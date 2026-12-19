@@ -10,6 +10,8 @@ yanked = "deny"
 [licenses]
 version = 2
 confidence-threshold = 0.9
+# The allow list is policy, not an inventory: licences no dependency uses yet are fine.
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
