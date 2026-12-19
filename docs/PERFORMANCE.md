@@ -6,10 +6,11 @@ is a bug, even if it adds a feature.
 ## Budgets
 
 These are measured on Apple Silicon (M1 or later) with release builds. Each one
-has a criterion benchmark, and CI fails if any of them gets more than 10% slower.
-That gate runs on a self-hosted Apple Silicon Mac, because shared CI machines
-vary too much for a 10% threshold. Until that runner exists, CI only checks
-that the benchmarks still run.
+has a criterion benchmark. There is no remote CI: before a change that could
+affect a budget, save a baseline with `cargo bench -- --save-baseline main`,
+then compare with `cargo bench -- --baseline main`. A slowdown of more than 10%
+needs a fix or a written justification in the commit message. The pre-push hook
+only checks that the benchmarks still run.
 
 - **Open a 1 GB / 10M-row CSV:** the first screen is scrollable in **under 1 s**.
 - **Keypress to frame:** **under 8 ms**, which is one frame at 120 Hz on

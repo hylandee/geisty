@@ -31,7 +31,7 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 
 # ---------------------------------------------------------------------------
 # Lints. Every crate opts in with `[lints] workspace = true`.
-# CI runs clippy with `-D warnings`, so every `warn` here fails the build.
+# The git hooks run clippy with `-D warnings`, so every `warn` here fails the build.
 # Silence a lint locally with `#[expect(clippy::x, reason = "...")]`, never `#[allow]`.
 # ---------------------------------------------------------------------------
 [workspace.lints.rust]

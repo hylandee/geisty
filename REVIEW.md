@@ -19,11 +19,6 @@ move into `docs/ARCHITECTURE.md` or get deleted.
 - [ ] **Text is ASCII-only for now.** Any other character draws as `?`.
   Real CSVs will need glyphs rasterised on demand into the atlas, including
   emoji and CJK fallback fonts. I plan to do this early in M1.
-- [ ] **Self-hosted benchmark runner: needs you.** Decided: benchmarks
-  gate merges on a self-hosted Mac (see `docs/PERFORMANCE.md`). Setting it
-  up needs a Mac that stays on, and a runner token from GitHub (repo
-  Settings → Actions → Runners → New self-hosted runner). Once it exists, I'll
-  add the CI job that compares against a stored baseline and fails at +10%.
 - [ ] **Spilled text that starts more than 32 columns off screen to the
   left isn't drawn.** Finding it means checking each empty cell to the left
   on every frame, so the search is capped. Raise the cap if real sheets need
@@ -43,8 +38,6 @@ move into `docs/ARCHITECTURE.md` or get deleted.
 - [ ] **Live resize draws synchronously** inside `setFrameSize:`, so the
   window never shows a stretched frame. If resizing ever stutters, the fix
   is `presentsWithTransaction`.
-- [ ] **The shader test skips when there's no GPU.** GitHub's macOS VMs may
-  have no Metal device, so shader compilation is only verified locally.
 - [ ] **Two pedantic lints are allowed workspace-wide**,
   `many_single_char_names` and `similar_names`, because geometry code is
   naturally `x, y, w, h` and `x0`/`x1`.

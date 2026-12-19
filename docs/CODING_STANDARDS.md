@@ -17,7 +17,9 @@ rules here.
 - **Toolchain:** pinned in `rust-toolchain.toml`. Bumping it is its own PR,
   fixing any new lints.
 - **Git hooks:** enable them once with `git config core.hooksPath .githooks`.
-  pre-commit runs fmt and clippy, and pre-push runs the tests.
+  pre-commit runs fmt and clippy. pre-push is the full gate, because there
+  is no remote CI: fmt, clippy, tests, docs, a benchmark smoke run, and
+  `cargo deny check` when cargo-deny is installed.
 
 ### Suppressing a lint
 

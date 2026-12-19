@@ -1,4 +1,14 @@
 #!/bin/sh
-# Slower gate: the whole test suite must pass before anything leaves the machine.
+# The full gate: nothing leaves the machine unless all of this passes.
+# There is no remote CI; this hook is the only check before code is pushed.
 set -e
+cargo fmt --all -- --check || { echo "pre-push: run 'cargo fmt --all'"; exit 1; }
+cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings
 cargo test --workspace --all-features --quiet
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
+cargo bench --workspace --quiet -- --test >/dev/null
+if command -v cargo-deny >/dev/null 2>&1; then
+    cargo deny check --hide-inclusion-graph
+else
+    echo "pre-push: cargo-deny not installed, skipping licence/advisory check (cargo install cargo-deny)"
+fi

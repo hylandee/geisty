@@ -11,7 +11,7 @@ Requires macOS on Apple Silicon. The Rust toolchain is pinned in
 `rust-toolchain.toml`, and `rustup` installs it automatically.
 
 ```sh
-git config core.hooksPath .githooks   # once: fmt + clippy on commit, tests on push
+git config core.hooksPath .githooks   # once: fmt + clippy on commit, full gate on push (no remote CI)
 cargo build
 cargo lint                            # clippy, warnings are errors
 cargo test --workspace
