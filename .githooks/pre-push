@@ -1,0 +1,4 @@
+#!/bin/sh
+# Slower gate: the whole test suite must pass before anything leaves the machine.
+set -e
+cargo test --workspace --all-features --quiet

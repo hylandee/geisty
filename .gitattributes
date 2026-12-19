@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# CSV fixtures are byte-exact round-trip tests: never normalise them.
+**/fixtures/** -text binary
+*.geisty binary

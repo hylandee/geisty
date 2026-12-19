@@ -1,0 +1,198 @@
+# geisty architecture
+
+geisty is a spreadsheet with vim keybindings for programmers who get handed
+CSV data, need to change it a bit, and pass it on. It runs on macOS only, draws
+with the GPU, and speed is its main feature.
+
+This file records **decisions**. Change a decision by editing this file in the
+same PR as the code that implements the change.
+
+## Product boundaries
+
+- **For:** keyboard-driven programmers working with large or messy CSVs.
+- **Not for:** Excel compatibility (no `.xlsx`, no Excel formula syntax),
+  charts, pivot tables, or financial modelling.
+- **Platform:** macOS on Apple Silicon only. No cross-platform layers.
+
+## Crates
+
+```
+geisty (bin) ──► geisty-gui ──► geisty-vim ──► geisty-core
+```
+
+- **geisty-core**: workbook, cells, CSV and `.geisty` I/O, formula parser and
+  evaluator, recalculation graph, undo tree. No UI or platform dependencies.
+  Everything here can be tested and benchmarked headlessly.
+- **geisty-vim**: the modal state machine. Turns key events into motions,
+  operators and core commands. No rendering. Specified by keystroke tests.
+- **geisty-gui**: AppKit window, Metal renderer and main-thread event loop,
+  through the `objc2` crates. The only crate allowed to touch Apple APIs.
+- **geisty**: command-line parsing and start-up.
+
+Dependencies point one way only, as in the diagram. `geisty-core` must never
+gain a dependency on `geisty-vim` or `geisty-gui`.
+
+## Threading
+
+- **Main thread:** AppKit, vim state, Metal rendering. It never blocks on the
+  engine.
+- **Engine thread:** owns the workbook and applies commands it receives over a
+  channel.
+- **Snapshots:** column data lives in `Arc`'d, copy-on-write chunks, so the
+  renderer reads an immutable snapshot without taking a lock.
+- **rayon pool:** bulk work (CSV parsing, sort, column formulas). Slow
+  operations report progress and can be cancelled with Ctrl-C.
+
+## Data model
+
+- **Cells:** free-form, like a spreadsheet: any cell can hold any type (empty,
+  number, text, bool, error, formula).
+- **Storage:** by column. Each column has a dense typed vector for its most
+  common type plus a sparse map for the cells that don't fit.
+- **CSV values:** cells loaded from CSV keep their original raw text, so
+  untouched cells are written back byte-for-byte.
+- **Header row:** a per-sheet flag, detected on import and toggled with
+  `:set header` / `:set noheader`. A header row is pinned at the top, skipped
+  by sort, filter and aggregates, and its names can be used in formulas.
+
+## Files
+
+- **CSV:** the delimiter, quote character, encoding, BOM, line endings and
+  header are detected on open, with overrides such as `:e ++delim=; ++enc=latin1`.
+  `:w` writes back to the file you opened, in the same dialect. Untouched rows
+  are written byte-for-byte and rows with missing columns are kept as they are.
+  Formulas are written as their values, with a warning.
+- **`.geisty`:** our own binary format.
+  - Starts with a magic number and a **mandatory format version**, followed by
+    a section table.
+  - Each sheet is stored as typed column chunks compressed with zstd, with
+    separate sections for formulas and view or format state.
+  - Files are memory-mapped and loaded lazily.
+  - Older versions are upgraded by explicit migration code.
+  - We do not derive the format with serde.
+- **Format by extension:** `:w name.geisty` keeps everything, and
+  `:w name.csv` writes values only.
+- **Filters:** a filter is view state, so `:w` writes all rows. Use
+  `:w ++visible out.csv` to write only the visible rows.
+
+## Formulas
+
+- **Cell formulas:** `=sum(B2:B9)`, for one-off and summary cells.
+- **Column formulas:** `:col total = price * qty` is stored once per column and
+  evaluated per row.
+- **Syntax:** our own, designed for programmers:
+  - lowercase function names
+  - `==`, `!=`, `&&`, `||` and `!`
+  - `"strings"`, joined with `..`
+  - `A1` cell references and `A1:B9` ranges
+  - column names written bare, or as `{first name}` when they contain spaces
+  - references to other sheets in the same workbook as `orders.price`
+  - built-in regex functions
+- **Evaluation:**
+  - Formulas are parsed into a typed AST.
+  - Column formulas compile to vectorised kernels that work through 4096-row
+    chunks in parallel on rayon.
+  - Cell formulas run on a small bytecode VM.
+  - No JIT for now.
+- **Recalculation:**
+  - A dependency graph treats each formula column as one node and indexes cell
+    ranges with an interval index.
+  - Only dirty chunks are recomputed.
+  - A circular reference becomes a `#CYCLE` error and never hangs the app.
+- **Lua (after v1):** an optional extension layer only, using mlua and LuaJIT.
+  It covers user functions, commands and config. Formulas are never evaluated
+  by Lua. Core keeps a function-registry seam so Lua can plug in.
+
+## Vim model
+
+- **Mapping:** a cell is a "character" and a row is a "line".
+- **Moving:**
+  - `hjkl`
+  - `w`/`b`/`e` jump to the edge of the data in a row, like Excel's
+    Ctrl+arrow, and `{`/`}` do the same vertically
+  - `0`, `^`, `$`, `gg`, `G`
+- **Whole rows and columns:** `dd`, `yy` and `cc` act on rows, and `dc` and
+  `yc` act on columns.
+- **Text objects:** `ir`/`ar` (row), `ic`/`ac` (column), `ip`/`ap` (block of
+  connected data).
+- **Visual modes:** `v` selects cells, `V` selects whole rows, `Ctrl-v`
+  selects a rectangle.
+- The mapping is provisional until playtesting, and every key can be remapped.
+- **Cell editing has two levels:**
+  - `i`/`a` start insert mode inside the cell.
+  - The first Esc drops into vim normal mode on the cell's text.
+  - The second Esc saves the cell and returns to the grid.
+  - Enter saves and moves down, Tab saves and moves right, Ctrl-c cancels.
+- **In v1:**
+  - counts and `.` repeat
+  - named, unnamed, yank and delete registers
+  - the jump list
+  - an undo tree: `u`, `Ctrl-r`, `g-`/`g+`, `:earlier`/`:later`
+- **Not in v1:** macros and marks.
+- **Clipboard:**
+  - Copy and paste are first-class. Cmd-C, Cmd-X and Cmd-V work in every
+    mode.
+  - `y`/`p` use the system clipboard by default; `:set clipboard=` keeps them
+    internal.
+  - Deletes go to the delete register only.
+  - Copies are put on the clipboard as TSV.
+  - `:yank md|csv|json` copies the selection as a markdown table, CSV or JSON.
+- **Saved undo history:** kept in a vim-style undodir,
+  `~/Library/Application Support/geisty/undo/`. Each file's history is matched
+  by its path and a hash of its contents, and is thrown away if the file was
+  changed outside geisty.
+
+## Buffers, sheets, windows
+
+- **Buffers:** each open file is a buffer (`:e`, `:ls`, `:b`).
+- **Sheets:** a `.geisty` file holds many sheets and a CSV holds one.
+  `gs`/`gS` move between sheets.
+- **Splits:** `:sp`, `:vs` and `Ctrl-w`. Each window has its own cursor and
+  scroll position.
+- **References to other files** are deferred to a future "projects" feature;
+  sheet references go through a source-resolver trait so other files can plug
+  in later.
+
+## Data commands (v1)
+
+- `:sort price!, name` sorts by several keys without reordering ties; `!`
+  means descending.
+- `:filter expr` hides rows that don't match, and `:filter!` shows them again.
+- `:g/expr/d` and `:v/expr/d` delete the rows that match or don't match.
+- `:uniq` removes duplicate rows.
+- `:split col ","` splits a column into new columns.
+- `:flatten` turns a formula column into plain values.
+
+Joins, pivots and shell pipes come later.
+
+## Formatting (v1)
+
+- Per-column number, percent and date display formats.
+- Alignment and column widths.
+- Frozen rows and columns.
+- Per-cell text colour, background colour and bold.
+
+Formatting never changes stored values or CSV output.
+
+## Launch and config
+
+- `geisty file.csv` reuses a running instance, `cmd | geisty -` reads from a
+  pipe, and `geisty --wait` blocks until the buffer is closed.
+- Ships as a signed, notarised `.app` through Homebrew Cask.
+- Config lives in `~/.config/geisty/config.toml` and is reloaded live. It
+  covers font, theme, per-mode keymaps and defaults.
+
+## Milestones
+
+1. **M0:** AppKit window, Metal grid of synthetic data at 120 Hz, and the
+   benchmark harness.
+2. **M1:** parallel CSV loading, navigation and the header row: a fast CSV
+   viewer.
+3. **M2:** editing, operators, visual modes, registers, undo tree and a
+   byte-exact `:w`: an everyday CSV editor.
+4. **M3:** formulas, then column formulas, then recalculation.
+5. **M4:** the `.geisty` format and saved undo history.
+6. **M5:** data commands and formatting.
+7. **M6:** buffers, sheets, splits and config.
+8. **After v1:** Lua, projects, joins, pivots, shell pipes and conditional
+   formatting.

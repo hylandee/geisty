@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fast gate: formatting and lints. Enable with: git config core.hooksPath .githooks
+set -e
+cargo fmt --all -- --check || { echo "pre-commit: run 'cargo fmt --all'"; exit 1; }
+cargo clippy --workspace --all-targets --all-features --quiet -- -D warnings

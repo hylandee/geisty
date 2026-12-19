@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/hylandee/geisty"
+publish = false
+
+[workspace.dependencies]
+geisty-core = { path = "crates/geisty-core" }
+geisty-vim = { path = "crates/geisty-vim" }
+geisty-gui = { path = "crates/geisty-gui" }
+
+# ---------------------------------------------------------------------------
+# Lints. Every crate opts in with `[lints] workspace = true`.
+# CI runs clippy with `-D warnings`, so every `warn` here fails the build.
+# Silence a lint locally with `#[expect(clippy::x, reason = "...")]`, never `#[allow]`.
+# ---------------------------------------------------------------------------
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+elided_lifetimes_in_paths = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+# Groups (priority -1 so the individual lints below override them).
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Pedantic lints that are mostly noise for us.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# Performance (nursery/restriction lints picked individually).
+redundant_clone = "warn"
+needless_collect = "warn"
+or_fun_call = "warn"
+clone_on_ref_ptr = "warn"      # write Arc::clone(&x) so refcount bumps are visible
+rc_buffer = "warn"
+large_stack_frames = "warn"
+large_stack_arrays = "warn"
+large_types_passed_by_value = "warn"
+trivially_copy_pass_by_ref = "warn"
+inefficient_to_string = "warn"
+format_push_string = "warn"
+verbose_file_reads = "warn"
+useless_let_if_seq = "warn"
+
+# Unsafe hygiene (we need unsafe for objc2/Metal and hot loops).
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+mem_forget = "warn"
+
+# Code smells / debugging leftovers.
+unwrap_used = "warn"           # use `expect("why this cannot fail")` or `?`
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+exit = "warn"
+allow_attributes = "warn"      # use #[expect] so stale suppressions get flagged
+allow_attributes_without_reason = "warn"
+lossy_float_literal = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+if_then_some_else_none = "warn"
+string_lit_chars_any = "warn"
+needless_raw_strings = "warn"
+semicolon_if_nothing_returned = "warn"
+cognitive_complexity = "warn"
+
+# ---------------------------------------------------------------------------
+# Profiles
+# ---------------------------------------------------------------------------
+# Dev: our code stays fast to compile, dependencies get optimised so the app
+# is usable (a debug-built CSV parser on 1 GB is unbearable).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+debug = "line-tables-only"     # symbolicated profiles (Instruments, samply) at no runtime cost
+# panic stays "unwind": the engine thread catches panics to attempt an emergency save.
+
+# For profiling: release speed + full debug info.
+[profile.profiling]
+inherits = "release"
+debug = true
+
+[profile.bench]
+inherits = "release"

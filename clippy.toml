@@ -1,0 +1,25 @@
+msrv = "1.90"
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+too-many-lines-threshold = 80
+cognitive-complexity-threshold = 20
+too-many-arguments-threshold = 6
+# Values above this many bytes must be passed by reference.
+pass-by-value-size-limit = 128
+# Stack frames above 64 KiB are a bug waiting to happen on worker threads.
+stack-size-threshold = 65536
+
+disallowed-types = [
+  { path = "std::collections::HashMap", reason = "SipHash is slow; use rustc_hash::FxHashMap (or ahash) unless the keys are attacker-controlled" },
+  { path = "std::collections::HashSet", reason = "SipHash is slow; use rustc_hash::FxHashSet" },
+  { path = "std::sync::Mutex", reason = "use parking_lot::Mutex, or better, avoid shared locks (see docs/PERFORMANCE.md)" },
+  { path = "std::sync::RwLock", reason = "use parking_lot::RwLock, or better, avoid shared locks (see docs/PERFORMANCE.md)" },
+]
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "never sleep to wait for work; use channels, condvars or the run loop" },
+]
+
+# Apple framework names are proper nouns, not code.
+doc-valid-idents = ["AppKit", "CoreText", "CoreGraphics", "ProMotion", "MacBook", "LuaJIT", ".."]

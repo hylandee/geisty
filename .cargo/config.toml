@@ -1,0 +1,8 @@
+# Every Apple Silicon Mac is at least an M1, so target it directly
+# (enables the full ARMv8.5 feature set the M1 supports for auto-vectorisation).
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=apple-m1"]
+
+[alias]
+lint = "clippy --workspace --all-targets --all-features -- -D warnings"
+fmt-check = "fmt --all -- --check"
