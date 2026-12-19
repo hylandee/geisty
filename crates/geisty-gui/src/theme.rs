@@ -27,6 +27,10 @@ pub struct Theme {
     pub status_bg: Rgba,
     /// Status line text.
     pub status_text: Rgba,
+    /// Background of pinned rows (the header row).
+    pub pinned_bg: Rgba,
+    /// Line under the pinned rows.
+    pub pinned_rule: Rgba,
 }
 
 const fn hex(rgb: u32) -> Rgba {
@@ -50,5 +54,7 @@ impl Theme {
         cursor_border: hex(0x4d_8c_f2),
         status_bg: hex(0x25_28_2d),
         status_text: hex(0xb8_bf_c9),
+        pinned_bg: hex(0x23_27_2e),
+        pinned_rule: hex(0x4a_50_5a),
     };
 }

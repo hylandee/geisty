@@ -15,6 +15,12 @@ geisty-core = { path = "crates/geisty-core" }
 geisty-vim = { path = "crates/geisty-vim" }
 geisty-gui = { path = "crates/geisty-gui" }
 
+# Core: fast byte search, memory-mapped files, data parallelism, fast hashing.
+memchr = { version = "2.8.4", default-features = false, features = ["std"] }
+memmap2 = "0.9.12"
+rayon = "1.12.0"
+rustc-hash = { version = "2.1.5", default-features = false, features = ["std"] }
+
 # macOS bindings (geisty-gui only).
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
@@ -25,6 +31,7 @@ objc2-core-text = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-core-foundation = "0.3.2"
 block2 = "0.6.2"
+dispatch2 = "0.3.1"
 
 # Dev / bench only.
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }

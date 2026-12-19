@@ -1,6 +1,7 @@
 //! Normal mode: counts, pending prefixes (`g`) and dispatch to motions.
 
 use geisty_core::Cursor;
+use geisty_core::csv::HeaderRow;
 
 use crate::key::Key;
 use crate::motion::{Motion, MotionContext, apply_motion};
@@ -60,7 +61,16 @@ impl NormalMode {
                 Key::Char('k') | Key::Up => Some(Motion::Up),
                 Key::Char('j') | Key::Down => Some(Motion::Down),
                 Key::Char('0') => Some(Motion::FirstCol),
+                Key::Char('^') => Some(Motion::FirstNonEmpty),
                 Key::Char('$') => Some(Motion::LastCol),
+                Key::Char('w') => Some(Motion::RunStartForward),
+                Key::Char('b') => Some(Motion::RunStartBackward),
+                Key::Char('e') => Some(Motion::RunEndForward),
+                Key::Char('}') => Some(Motion::DataEdgeDown),
+                Key::Char('{') => Some(Motion::DataEdgeUp),
+                Key::Char('H') => Some(Motion::ScreenTop),
+                Key::Char('M') => Some(Motion::ScreenMiddle),
+                Key::Char('L') => Some(Motion::ScreenBottom),
                 Key::Char('G') => Some(Motion::LastRow),
                 Key::Ctrl('d') => Some(Motion::HalfPageDown),
                 Key::Ctrl('u') => Some(Motion::HalfPageUp),
@@ -79,44 +89,139 @@ impl NormalMode {
     }
 }
 
+/// What a key press changed, for the editor to act on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing visible changed.
+    None,
+    /// The cursor moved.
+    Moved,
+    /// The command line opened, closed or changed.
+    CommandLine,
+    /// An ex command the editor must carry out.
+    Run(ExCommand),
+    /// A message for the status line, such as an error.
+    Message(String),
+}
+
+/// Ex commands that act outside the cursor, carried out by the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExCommand {
+    /// `:q`: close the window.
+    Quit,
+    /// `:set header` / `:set noheader`.
+    SetHeader(HeaderRow),
+}
+
 /// The editor state driven by keys: mode plus cursor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vim {
     /// Normal-mode parser state.
     pub normal: NormalMode,
     /// The cursor.
     pub cursor: Cursor,
+    /// The `:` command line being typed, if open.
+    command_line: Option<String>,
 }
 
 impl Vim {
-    /// Handles one key. Returns `true` if the cursor moved.
-    pub fn handle(&mut self, key: Key, ctx: MotionContext) -> bool {
+    /// Handles one key.
+    pub fn handle(&mut self, key: Key, ctx: &MotionContext<'_>) -> Effect {
+        if self.command_line.is_some() {
+            return self.command_key(key, ctx);
+        }
+        if key == Key::Char(':') && !self.normal.pending_g {
+            self.normal = NormalMode::default();
+            self.command_line = Some(String::new());
+            return Effect::CommandLine;
+        }
         match self.normal.feed(key) {
             Some(Command::Move { motion, count }) => {
-                let next = apply_motion(self.cursor, motion, count, ctx);
-                let moved = next != self.cursor;
-                self.cursor = next;
-                moved
+                self.move_to(apply_motion(self.cursor, motion, count, ctx))
             }
-            None => false,
+            None => Effect::None,
         }
+    }
+
+    /// The command line's text (without the `:`), if it is open.
+    pub fn command_line(&self) -> Option<&str> {
+        self.command_line.as_deref()
+    }
+
+    fn move_to(&mut self, next: Cursor) -> Effect {
+        let moved = next != self.cursor;
+        self.cursor = next;
+        if moved { Effect::Moved } else { Effect::None }
+    }
+
+    fn command_key(&mut self, key: Key, ctx: &MotionContext<'_>) -> Effect {
+        let Some(line) = self.command_line.as_mut() else {
+            return Effect::None;
+        };
+        match key {
+            Key::Char(c) => line.push(c),
+            Key::Backspace => {
+                if line.pop().is_none() {
+                    self.command_line = None;
+                }
+            }
+            Key::Ctrl('u') => line.clear(),
+            Key::Esc | Key::Ctrl('c') => self.command_line = None,
+            Key::Enter => {
+                let text = self.command_line.take().unwrap_or_default();
+                return self.run(text.trim(), ctx);
+            }
+            _ => return Effect::None,
+        }
+        Effect::CommandLine
+    }
+
+    fn run(&mut self, text: &str, ctx: &MotionContext<'_>) -> Effect {
+        if text.is_empty() {
+            return Effect::CommandLine;
+        }
+        if let Ok(line) = text.parse::<u32>() {
+            let next = apply_motion(self.cursor, Motion::FirstRow, Some(line.max(1)), ctx);
+            return match self.move_to(next) {
+                Effect::None => Effect::CommandLine,
+                e => e,
+            };
+        }
+        let mut words = text.split_whitespace();
+        let command = match (words.next(), words.next(), words.next()) {
+            (Some("q" | "q!" | "quit" | "quit!" | "qa" | "qa!"), None, _) => ExCommand::Quit,
+            (Some("set" | "se"), Some("header"), None) => ExCommand::SetHeader(HeaderRow::Present),
+            (Some("set" | "se"), Some("noheader"), None) => ExCommand::SetHeader(HeaderRow::Absent),
+            _ => return Effect::Message(format!("Not an editor command: {text}")),
+        };
+        Effect::Run(command)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use geisty_core::GridSize;
+    use geisty_core::Row;
 
     use super::*;
     use crate::key::parse_keys;
+    use crate::testing::Picture;
 
-    const CTX: MotionContext = MotionContext {
-        size: GridSize {
-            rows: 1000,
-            cols: 26,
-        },
-        page_rows: 20,
-    };
+    /// A 1000 x 26 sheet of full cells.
+    fn full() -> Picture {
+        Picture::new(&format!("{}\n", "x".repeat(26)).repeat(1000))
+    }
+
+    fn run(sheet: &Picture, vim: &mut Vim, keys: &str) -> Vec<Effect> {
+        let ctx = MotionContext {
+            sheet,
+            top_row: Row(0),
+            page_rows: 20,
+        };
+        parse_keys(keys)
+            .into_iter()
+            .map(|k| vim.handle(k, &ctx))
+            .collect()
+    }
 
     /// Starts at `start`, types `keys`, and asserts the cursor ends at `expected`.
     #[track_caller]
@@ -125,9 +230,7 @@ mod tests {
             cursor: Cursor::new(start.0, start.1),
             ..Vim::default()
         };
-        for key in parse_keys(keys) {
-            vim.handle(key, CTX);
-        }
+        run(&full(), &mut vim, keys);
         assert_eq!(
             (vim.cursor.row.0, vim.cursor.col.0),
             expected,
@@ -207,15 +310,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_grid_keeps_cursor_at_origin() {
-        let ctx = MotionContext {
-            size: GridSize::default(),
-            page_rows: 20,
-        };
+    fn data_motions_take_counts() {
+        let sheet = Picture::new("x.x.x.x.x");
         let mut vim = Vim::default();
-        for key in parse_keys("jjlG$") {
-            vim.handle(key, ctx);
-        }
+        run(&sheet, &mut vim, "3w");
+        assert_eq!(vim.cursor, Cursor::new(0, 6));
+        run(&sheet, &mut vim, "2b");
+        assert_eq!(vim.cursor, Cursor::new(0, 2));
+    }
+
+    #[test]
+    fn empty_grid_keeps_cursor_at_origin() {
+        let sheet = Picture::new("");
+        let mut vim = Vim::default();
+        run(&sheet, &mut vim, "jjlG$w}");
         assert_eq!(vim.cursor, Cursor::new(0, 0));
     }
 
@@ -227,5 +335,62 @@ mod tests {
         assert!(n.is_pending());
         n.feed(Key::Char('j'));
         assert!(!n.is_pending());
+    }
+
+    #[test]
+    fn colon_number_goes_to_that_row() {
+        assert_keys((500, 3), ":42<CR>", (41, 3));
+        assert_keys((500, 3), ":0<CR>", (0, 3));
+        assert_keys((5, 3), ":99999<CR>", (999, 3));
+    }
+
+    #[test]
+    fn command_line_is_edited_and_cancelled() {
+        let sheet = full();
+        let mut vim = Vim::default();
+        run(&sheet, &mut vim, ":set heax<BS>");
+        assert_eq!(vim.command_line(), Some("set hea"));
+        run(&sheet, &mut vim, "<Esc>");
+        assert_eq!(vim.command_line(), None);
+        run(&sheet, &mut vim, ":<BS>");
+        assert_eq!(
+            vim.command_line(),
+            None,
+            "backspace on an empty line closes it"
+        );
+        run(&sheet, &mut vim, ":12<C-c>j");
+        assert_eq!(
+            vim.cursor,
+            Cursor::new(1, 0),
+            "cancelled, then j works again"
+        );
+    }
+
+    #[test]
+    fn ex_commands_are_returned_to_the_editor() {
+        let sheet = full();
+        let mut vim = Vim::default();
+        let last = |effects: Vec<Effect>| effects.last().cloned();
+        assert_eq!(
+            last(run(&sheet, &mut vim, ":q<CR>")),
+            Some(Effect::Run(ExCommand::Quit))
+        );
+        assert_eq!(
+            last(run(&sheet, &mut vim, ":set noheader<CR>")),
+            Some(Effect::Run(ExCommand::SetHeader(HeaderRow::Absent)))
+        );
+        assert_eq!(
+            last(run(&sheet, &mut vim, ":se header<CR>")),
+            Some(Effect::Run(ExCommand::SetHeader(HeaderRow::Present)))
+        );
+        assert_eq!(
+            last(run(&sheet, &mut vim, ":frob<CR>")),
+            Some(Effect::Message("Not an editor command: frob".into()))
+        );
+    }
+
+    #[test]
+    fn keys_typed_on_the_command_line_are_not_motions() {
+        assert_keys((0, 0), ":jjj<Esc>", (0, 0));
     }
 }

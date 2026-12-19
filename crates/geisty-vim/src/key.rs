@@ -21,12 +21,18 @@ pub enum Key {
     PageUp,
     /// Page down.
     PageDown,
+    /// Return.
+    Enter,
+    /// Delete backwards.
+    Backspace,
+    /// Tab.
+    Tab,
 }
 
 /// Parses vim key notation such as `"3j<C-d>gg<Esc>"` into keys.
 ///
 /// Supported names: `<C-x>`, `<Esc>`, `<Up>`, `<Down>`, `<Left>`, `<Right>`,
-/// `<PageUp>`, `<PageDown>`, `<lt>` (a literal `<`). Unknown `<...>` names
+/// `<PageUp>`, `<PageDown>`, `<CR>`, `<BS>`, `<Tab>`, `<lt>` (a literal `<`). Unknown `<...>` names
 /// panic, since this is used for tests and config with fixed input.
 pub fn parse_keys(notation: &str) -> Vec<Key> {
     let mut keys = Vec::with_capacity(notation.len());
@@ -63,6 +69,9 @@ fn named_key(name: &str) -> Option<Key> {
         "right" => Key::Right,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
+        "cr" | "enter" => Key::Enter,
+        "bs" => Key::Backspace,
+        "tab" => Key::Tab,
         "lt" => Key::Char('<'),
         _ => return None,
     })
@@ -90,6 +99,14 @@ mod tests {
     #[test]
     fn named_keys_are_case_insensitive() {
         assert_eq!(parse_keys("<c-U><DOWN>"), vec![Key::Ctrl('u'), Key::Down]);
+    }
+
+    #[test]
+    fn parses_editing_keys() {
+        assert_eq!(
+            parse_keys("<CR><BS><Tab>"),
+            vec![Key::Enter, Key::Backspace, Key::Tab]
+        );
     }
 
     #[test]

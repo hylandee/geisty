@@ -22,6 +22,7 @@ fn scene_4k(c: &mut Criterion) {
         scroll_y: 5_000_000.0 * metrics.row_height,
         width: w,
         height: h,
+        frozen_rows: 1,
     };
     let glyphs = GlyphTable::monospace(16.0, 20.0, 6.0);
     let mut scene = Scene::default();
@@ -37,6 +38,7 @@ fn scene_4k(c: &mut Criterion) {
                 glyphs: &glyphs,
                 theme: &Theme::DARK,
                 surface: [3840.0, 2160.0],
+                status_left: "A1",
                 status_right: "build 0.00 ms  encode 0.00 ms",
             });
             black_box(scene.glyphs.len())

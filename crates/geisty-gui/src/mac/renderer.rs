@@ -2,6 +2,7 @@
 //! into a `CAMetalLayer` drawable, with three frames in flight.
 
 use std::ffi::c_void;
+use std::ops::Range;
 use std::ptr::NonNull;
 
 use objc2::rc::Retained;
@@ -17,7 +18,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use super::atlas::Atlas;
+use super::atlas::{Atlas, AtlasChange};
 use crate::scene::Scene;
 use crate::theme::Rgba;
 
@@ -100,6 +101,18 @@ impl Renderer {
     /// Replaces the glyph atlas (after a display scale change).
     pub(crate) fn set_atlas(&mut self, atlas: &Atlas) {
         self.atlas = upload_atlas(&self.device, atlas);
+    }
+
+    /// Brings the GPU copy of the atlas up to date after glyphs were added.
+    ///
+    /// New glyphs only ever go into space no earlier glyph used, so frames
+    /// still in flight never sample the texels this rewrites.
+    pub(crate) fn update_atlas(&mut self, atlas: &Atlas, change: &AtlasChange) {
+        match change {
+            AtlasChange::None => {}
+            AtlasChange::Resized => self.set_atlas(atlas),
+            AtlasChange::Rows(rows) => copy_rows(&self.atlas, atlas, rows.clone()),
+        }
     }
 
     /// The layer to host in the view.
@@ -258,26 +271,40 @@ fn upload_atlas(device: &Device, atlas: &Atlas) -> Retained<ProtocolObject<dyn M
     let texture = device
         .newTextureWithDescriptor(&desc)
         .expect("allocating the glyph atlas");
+    copy_rows(&texture, atlas, 0..atlas.height);
+    texture
+}
+
+/// Copies rows `rows` of the atlas bitmap into `texture`.
+fn copy_rows(texture: &ProtocolObject<dyn MTLTexture>, atlas: &Atlas, rows: Range<usize>) {
+    let rows = rows.start..rows.end.min(atlas.height);
+    if rows.is_empty() {
+        return;
+    }
     let region = MTLRegion {
-        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        origin: MTLOrigin {
+            x: 0,
+            y: rows.start,
+            z: 0,
+        },
         size: MTLSize {
             width: atlas.width,
-            height: atlas.height,
+            height: rows.len(),
             depth: 1,
         },
     };
-    // SAFETY: `pixels` holds width*height bytes with rows of `width` bytes,
-    // matching the R8 texture's region.
+    let bytes = &atlas.pixels[rows.start * atlas.width..rows.end * atlas.width];
+    // SAFETY: `bytes` holds `rows.len()` rows of `width` bytes, matching the
+    // R8 region, and the texture is at least as tall as the bitmap.
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region,
             0,
-            NonNull::new(atlas.pixels.as_ptr().cast_mut().cast::<c_void>())
-                .expect("Vec pointer is non-null"),
+            NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
+                .expect("slice pointer is non-null"),
             atlas.width,
         );
     }
-    texture
 }
 
 #[cfg(test)]

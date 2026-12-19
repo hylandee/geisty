@@ -4,6 +4,7 @@
 //! testable headlessly and benchmarkable in isolation.
 
 pub mod coord;
+pub mod csv;
 pub mod layout;
 pub mod sheet;
 pub mod synthetic;
@@ -11,6 +12,6 @@ pub mod viewport;
 
 pub use coord::{Col, Cursor, GridSize, Row};
 pub use layout::{ColumnLayout, GridMetrics};
-pub use sheet::{Align, CellSource};
+pub use sheet::{Align, CellSource, Direction};
 pub use synthetic::SyntheticSheet;
 pub use viewport::{Viewport, VisibleRange};

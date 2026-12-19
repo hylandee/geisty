@@ -51,6 +51,14 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   common type plus a sparse map for the cells that don't fit.
 - **CSV values:** cells loaded from CSV keep their original raw text, so
   untouched cells are written back byte-for-byte.
+- **How a CSV is held (M1):** the file is memory-mapped and indexed by the
+  byte offset where each row starts (8 bytes per row), found in one parallel
+  pass. A row is split into fields only when it is read, in practice the rows
+  on screen. A background pass then records, per 4096-row chunk, which
+  columns are empty, full or mixed: that gives the exact column count and lets
+  `{`/`}` skip long runs. Typed columnar storage is built on top of this when
+  editing (M2) and formulas (M3) need it, rather than copying every cell up
+  front.
 - **Header row:** a per-sheet flag, detected on import and toggled with
   `:set header` / `:set noheader`. A header row is pinned at the top, skipped
   by sort, filter and aggregates, and its names can be used in formulas.
@@ -108,9 +116,13 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
 - **Mapping:** a cell is a "character" and a row is a "line".
 - **Moving:**
   - `hjkl`
-  - `w`/`b`/`e` jump to the edge of the data in a row, like Excel's
-    Ctrl+arrow, and `{`/`}` do the same vertically
-  - `0`, `^`, `$`, `gg`, `G`
+  - A run of non-empty cells is a "word": `w` goes to the start of the next
+    run in the row, `e` to the end of this or the next run, `b` to the start
+    of this or the previous run.
+  - `{`/`}` jump up/down a column exactly like Excel's Ctrl+Up/Down: to the
+    far end of the run of data, or across a gap to the next data.
+  - `0`, `^` (first non-empty cell), `$`, `gg`, `G`, `H`/`M`/`L`
+  - `:N` goes to row N.
 - **Whole rows and columns:** `dd`, `yy` and `cc` act on rows, and `dc` and
   `yc` act on columns.
 - **Text objects:** `ir`/`ar` (row), `ic`/`ac` (column), `ip`/`ap` (block of

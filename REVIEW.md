@@ -16,15 +16,10 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   modules we use once M0 settles.
 - [ ] **Apple Silicon only, macOS 14+.** The code uses `NSView`'s display
   link, which needs macOS 14 Sonoma, and the build targets `apple-m1`.
-- [ ] **Text is ASCII-only for now.** Any other character draws as `?`.
-  Real CSVs will need glyphs rasterised on demand into the atlas, including
-  emoji and CJK fallback fonts. I plan to do this early in M1.
 - [ ] **Spilled text that starts more than 32 columns off screen to the
   left isn't drawn.** Finding it means checking each empty cell to the left
   on every frame, so the search is capped. Raise the cap if real sheets need
   it.
-- [ ] **The sample data leaves the cell after a long phrase empty**, so you
-  can see text spill in the demo.
 - [ ] **Keyboard input is untested in the running app.** I can screenshot
   the window, but sending keys would take over your screen. Please try
   `hjkl`, `3j`, `gg`, `G`, `42G`, `0`, `$`, `Ctrl-d`/`Ctrl-u`/`Ctrl-f`/`Ctrl-b`,
@@ -49,6 +44,54 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   page motions), all in `geisty-vim` with keystroke tests. Data-aware
   motions (`w`/`b`/`{`/`}`/`^`) wait for real data in M1.
 
+## M1
+
+- [ ] **CSVs are not copied into columnar storage.** The file is
+  memory-mapped, rows are found by their start offsets, and fields are split
+  only for the rows on screen (recorded in `docs/ARCHITECTURE.md`). The
+  architecture said "columnar storage" from the start; copying 15M rows into
+  columns would cost seconds and gigabytes before the first frame, so I
+  propose building columns only when editing and formulas need them.
+- [ ] **Memory-mapped files can change underneath us.** If another program
+  truncates the file while geisty has it open, reading the lost part crashes
+  geisty. Every editor that memory-maps files has this risk. M2 checks for
+  outside changes before `:w`; copying files under some size into memory
+  instead would remove the risk for small files.
+- [ ] **Memory use on big files looks high.** With the 1 GB file open,
+  Activity Monitor shows about 1.3 GB, but most of that is the file's own
+  pages, which macOS can drop at any time. geisty's own memory is the row index
+  (8 bytes a row, 124 MB for 15.5M rows); it could be halved later.
+- [ ] **Header detection is a heuristic.** A first row of distinct text names
+  counts as a header unless the columns below argue otherwise, because
+  programmers' CSVs almost always have one. `:set noheader` fixes a wrong
+  guess. The header row is row 1 and is pinned; the cursor can go onto it.
+- [ ] **Semicolon files with decimal commas** (`1,5;2,3`) are detected as
+  semicolon-separated when they have a header row; without one, the comma can
+  win. `++delim=;` (with `:e`, M6) will be the way to override it.
+- [ ] **Windows-1252 is assumed for any non-UTF-8 file.** Other encodings
+  (UTF-16, Shift-JIS) say "not supported" or show wrong characters.
+- [ ] **`w`/`b`/`e` follow vim's word motions** over runs of non-empty
+  cells, and `{`/`}` follow Excel's Ctrl+Up/Down. Ctrl+Right in Excel stops
+  at both ends of a run, which here is `e` then `w`. Playtest these.
+- [ ] **`$` still goes to the sheet's last column**, not the last non-empty
+  cell in the row.
+- [ ] **Emoji draw in grey**, because the glyph atlas holds coverage only. A
+  colour atlas for emoji is a separate texture.
+- [ ] **Combining characters are drawn one by one**, so a letter followed by
+  a separate accent mark may not combine correctly. Proper text shaping comes
+  with cell editing.
+- [ ] **CJK characters are wider than a column's character count expects**,
+  so CJK-heavy columns size a little too narrow.
+- [ ] **Column widths come from the first 200 rows**, between 3 and 40
+  characters. Resizing columns by hand comes with formatting (M5).
+- [ ] **`{`/`}` before the background pass finishes** check at most
+  100,000 cells one by one, and stop there instead of stalling.
+- [ ] **Loading runs on a plain named thread** (`geisty-load`), a stand-in for
+  M2's engine thread. Reading from a pipe can block it indefinitely, which is
+  why it isn't on the rayon pool.
+- [ ] **`geisty` with no file shows the demo data.** `--wait` and reusing a
+  running instance are M6.
+
 ## Measured (M0, M2 MacBook, release build)
 
 - Building a full 4K frame's instance lists, 5M rows deep: **45 µs**,
@@ -57,3 +100,15 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   sample data).
 - Idle CPU: **0.0%** (the display link pauses when nothing changed).
 - Memory: about 78 MB resident with the window open.
+
+## Measured (M1, M2 MacBook, release build)
+
+- Finding rows: **16.7 GB/s**; reading every row for the summary:
+  **3.9 GB/s** (`cargo bench -p geisty-core --bench csv`, 100 MB in memory).
+- Opening a 1 GB, 15.5M-row CSV from disk (`cargo run --release -p
+  geisty-core --example load`): rows found in **68 ms** with the file in
+  the OS cache and **251 ms** without; every row read in **336 ms**.
+- In the app, from the window appearing to everything loaded:
+  **363 ms** with the file cached, **1.2 s** cold. The sheet can be
+  scrolled before the second half of that.
+- Building a 4K frame with a pinned header row: about 50 µs (bench).

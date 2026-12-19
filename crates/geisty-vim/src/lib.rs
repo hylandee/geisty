@@ -5,7 +5,9 @@
 pub mod key;
 pub mod motion;
 pub mod normal;
+#[cfg(test)]
+mod testing;
 
 pub use key::{Key, parse_keys};
 pub use motion::{Motion, MotionContext, apply_motion};
-pub use normal::{Command, NormalMode, Vim};
+pub use normal::{Command, Effect, ExCommand, NormalMode, Vim};

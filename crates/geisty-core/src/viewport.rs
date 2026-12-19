@@ -7,22 +7,30 @@ use crate::layout::{ColumnLayout, GridMetrics};
 
 /// The scroll position and size of the cell area (the grid without header
 /// and gutter), in device pixels.
+///
+/// The first `frozen_rows` rows (a header row) are pinned at the top of the
+/// cell area; the rest scroll beneath them. `scroll_y` is measured in the
+/// scrolling part, from the top of the first unfrozen row.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Viewport {
     /// Horizontal scroll offset from the left edge of column A.
     pub scroll_x: f64,
-    /// Vertical scroll offset from the top edge of row 1.
+    /// Vertical scroll offset from the top edge of the first unfrozen row.
     pub scroll_y: f64,
     /// Width of the visible cell area.
     pub width: f64,
-    /// Height of the visible cell area.
+    /// Height of the visible cell area, pinned rows included.
     pub height: f64,
+    /// Rows pinned at the top.
+    pub frozen_rows: u32,
 }
 
 /// Rows and columns at least partly visible.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisibleRange {
-    /// Visible rows.
+    /// Pinned rows (always visible, drawn at the top).
+    pub pinned: Range<u32>,
+    /// Visible rows of the scrolling area.
     pub rows: Range<u32>,
     /// Visible columns.
     pub cols: Range<u32>,
@@ -36,8 +44,10 @@ impl Viewport {
         layout: &ColumnLayout,
         size: GridSize,
     ) -> VisibleRange {
-        let first_row = to_index(self.scroll_y / metrics.row_height);
-        let end_row = to_index(((self.scroll_y + self.height) / metrics.row_height).ceil());
+        let frozen = self.frozen_rows.min(size.rows);
+        let first_row = frozen.saturating_add(to_index(self.scroll_y / metrics.row_height));
+        let bottom = (self.scroll_y + self.scroll_height(metrics)) / metrics.row_height;
+        let end_row = frozen.saturating_add(to_index(bottom.ceil()));
         let rows = first_row.min(size.rows)..end_row.min(size.rows);
 
         let cols_len = layout.len().min(size.cols);
@@ -48,6 +58,7 @@ impl Viewport {
             if layout.x(c) < right { c.0 + 1 } else { c.0 }
         });
         VisibleRange {
+            pinned: 0..frozen,
             rows,
             cols: first_col.min(cols_len)..end_col.min(cols_len),
         }
@@ -62,21 +73,25 @@ impl Viewport {
         layout: &ColumnLayout,
         size: GridSize,
     ) {
-        let content_h = f64::from(size.rows) * metrics.row_height;
+        let scrolling_rows = size.rows.saturating_sub(self.frozen_rows);
+        let content_h = f64::from(scrolling_rows) * metrics.row_height;
         let max_x = (layout.total_width() - self.width).max(0.0);
-        let max_y = (content_h - self.height).max(0.0);
+        let max_y = (content_h - self.scroll_height(metrics)).max(0.0);
         self.scroll_x = (self.scroll_x + dx).clamp(0.0, max_x);
         self.scroll_y = (self.scroll_y + dy).clamp(0.0, max_y);
     }
 
     /// Scrolls the minimum amount needed to show the whole cursor cell.
     pub fn reveal(&mut self, cursor: Cursor, metrics: &GridMetrics, layout: &ColumnLayout) {
-        let top = f64::from(cursor.row.0) * metrics.row_height;
-        let bottom = top + metrics.row_height;
-        if top < self.scroll_y {
-            self.scroll_y = top;
-        } else if bottom > self.scroll_y + self.height {
-            self.scroll_y = (bottom - self.height).max(0.0);
+        if let Some(scrolled) = cursor.row.0.checked_sub(self.frozen_rows) {
+            let top = f64::from(scrolled) * metrics.row_height;
+            let bottom = top + metrics.row_height;
+            let height = self.scroll_height(metrics);
+            if top < self.scroll_y {
+                self.scroll_y = top;
+            } else if bottom > self.scroll_y + height {
+                self.scroll_y = (bottom - height).max(0.0);
+            }
         }
 
         let left = layout.x(cursor.col);
@@ -88,14 +103,37 @@ impl Viewport {
         }
     }
 
-    /// Number of whole rows that fit in the viewport (at least 1).
+    /// Number of whole rows that fit in the scrolling area (at least 1).
     pub fn page_rows(&self, metrics: &GridMetrics) -> u32 {
-        to_index(self.height / metrics.row_height).max(1)
+        to_index(self.scroll_height(metrics) / metrics.row_height).max(1)
     }
 
-    /// The row at the top of the viewport.
+    /// The first row of the scrolling area on screen.
     pub fn top_row(&self, metrics: &GridMetrics) -> Row {
-        Row(to_index(self.scroll_y / metrics.row_height))
+        Row(self
+            .frozen_rows
+            .saturating_add(to_index(self.scroll_y / metrics.row_height)))
+    }
+
+    /// Height of the pinned rows.
+    pub fn pinned_height(&self, metrics: &GridMetrics) -> f64 {
+        f64::from(self.frozen_rows) * metrics.row_height
+    }
+
+    /// Height of the scrolling area below the pinned rows.
+    pub fn scroll_height(&self, metrics: &GridMetrics) -> f64 {
+        (self.height - self.pinned_height(metrics)).max(0.0)
+    }
+
+    /// The top of `row` relative to the top of the cell area.
+    pub fn row_y(&self, row: Row, metrics: &GridMetrics) -> f64 {
+        match row.0.checked_sub(self.frozen_rows) {
+            None => f64::from(row.0) * metrics.row_height,
+            Some(scrolled) => {
+                self.pinned_height(metrics) + f64::from(scrolled) * metrics.row_height
+                    - self.scroll_y
+            }
+        }
     }
 
     /// The column at the left edge of the viewport (if any).
@@ -143,6 +181,7 @@ mod tests {
             scroll_y,
             width: 350.0,
             height: 200.0,
+            frozen_rows: 0,
         }
     }
 
@@ -152,6 +191,7 @@ mod tests {
         assert_eq!(
             r,
             VisibleRange {
+                pinned: 0..0,
                 rows: 0..10,
                 cols: 0..4
             }
@@ -164,6 +204,7 @@ mod tests {
         assert_eq!(
             r,
             VisibleRange {
+                pinned: 0..0,
                 rows: 0..11,
                 cols: 0..4
             }
@@ -173,10 +214,8 @@ mod tests {
     #[test]
     fn column_starting_exactly_at_right_edge_is_not_visible() {
         let v = Viewport {
-            scroll_x: 0.0,
-            scroll_y: 0.0,
             width: 300.0,
-            height: 200.0,
+            ..vp(0.0, 0.0)
         };
         assert_eq!(v.visible(&M, &layout(), SIZE).cols, 0..3);
     }
@@ -188,6 +227,7 @@ mod tests {
         assert_eq!(
             r,
             VisibleRange {
+                pinned: 0..0,
                 rows: 0..3,
                 cols: 0..2
             }
@@ -232,5 +272,40 @@ mod tests {
             ..vp(0.0, 0.0)
         };
         assert_eq!(tiny.page_rows(&M), 1);
+    }
+
+    fn frozen(scroll_y: f64) -> Viewport {
+        Viewport {
+            frozen_rows: 1,
+            ..vp(0.0, scroll_y)
+        }
+    }
+
+    #[test]
+    fn frozen_row_is_pinned_and_rows_scroll_beneath_it() {
+        let v = frozen(30.0);
+        let r = v.visible(&M, &layout(), SIZE);
+        assert_eq!(r.pinned, 0..1);
+        // A 180px scrolling area showing pixels 30..210 of the scrolling rows
+        // (rows 1, 2, ...): rows 2 to 11, the last one partly.
+        assert_eq!(r.rows, 2..12);
+        assert_eq!(v.row_y(Row(0), &M), 0.0);
+        assert_eq!(v.row_y(Row(2), &M), 20.0 + 20.0 - 30.0);
+        assert_eq!(v.top_row(&M), Row(2));
+        assert_eq!(v.page_rows(&M), 9);
+    }
+
+    #[test]
+    fn frozen_rows_never_scroll_and_reveal_ignores_them() {
+        let mut v = frozen(0.0);
+        v.reveal(Cursor::new(0, 0), &M, &layout());
+        assert_eq!(v.scroll_y, 0.0);
+        v.reveal(Cursor::new(20, 0), &M, &layout());
+        // Row 20 is the 20th scrolling row; its bottom (400) meets the 180px area.
+        assert_eq!(v.scroll_y, 400.0 - 180.0);
+        v.reveal(Cursor::new(0, 0), &M, &layout());
+        assert_eq!(v.scroll_y, 400.0 - 180.0, "pinned row needs no scrolling");
+        v.scroll_by(0.0, 1e12, &M, &layout(), SIZE);
+        assert_eq!(v.scroll_y, f64::from(SIZE.rows - 1) * 20.0 - 180.0);
     }
 }

@@ -5,6 +5,8 @@
 //! headlessly. Owns its buffers and reuses them: no allocation per frame once
 //! warm.
 
+use std::ops::Range;
+
 use geisty_core::{Align, CellSource, Col, ColumnLayout, Cursor, GridMetrics, Row, Viewport};
 
 use crate::glyphs::GlyphTable;
@@ -66,7 +68,9 @@ pub struct FrameInput<'a, S: CellSource> {
     pub theme: &'a Theme,
     /// Drawable size in device pixels.
     pub surface: [f32; 2],
-    /// Text for the right side of the status line (timings, pending keys).
+    /// Text for the left side of the status line (cursor, command line).
+    pub status_left: &'a str,
+    /// Text for the right side of the status line (file, timings).
     pub status_right: &'a str,
 }
 
@@ -77,6 +81,8 @@ pub struct Scene {
     pub quads: Vec<QuadInstance>,
     /// Glyphs, drawn after all quads.
     pub glyphs: Vec<GlyphInstance>,
+    /// Characters drawn as `?` because they have no glyph yet.
+    pub missing: Vec<char>,
     scratch: String,
 }
 
@@ -101,47 +107,98 @@ fn f(v: f64) -> f32 {
     v as f32
 }
 
+/// Screen geometry shared by the parts of a frame.
+#[derive(Clone, Copy)]
+struct Bands {
+    /// The whole cell area.
+    cells: Clip,
+    /// Pinned rows at the top of the cell area.
+    pinned: Clip,
+    /// The scrolling rows below them.
+    scrolling: Clip,
+    /// Number of pinned rows.
+    frozen: u32,
+}
+
+impl Bands {
+    fn for_row(self, row: u32) -> Clip {
+        if row < self.frozen {
+            self.pinned
+        } else {
+            self.scrolling
+        }
+    }
+}
+
 impl Scene {
     /// Rebuilds the instance lists for `input`, reusing existing capacity.
+    ///
+    /// Characters with no glyph yet are drawn as `?` and listed in
+    /// [`Scene::missing`]; rasterise them and build again.
     pub fn build<S: CellSource>(&mut self, input: &FrameInput<'_, S>) {
         self.quads.clear();
         self.glyphs.clear();
+        self.missing.clear();
         let m = input.metrics;
+        let vp = input.viewport;
+        let t = input.theme;
         let [sw, sh] = input.surface;
         let (gx, hy) = (f(m.gutter_width), f(m.header_height));
-        let status_h = f(status_height(m));
-        let cells_clip = Clip([gx, hy, sw, sh - status_h]);
-        let range = input.viewport.visible(m, input.layout, input.sheet.size());
+        let bottom = sh - f(status_height(m));
+        let split = (hy + f(vp.pinned_height(m))).min(bottom);
+        let bands = Bands {
+            cells: Clip([gx, hy, sw, bottom]),
+            pinned: Clip([gx, hy, sw, split]),
+            scrolling: Clip([gx, split, sw, bottom]),
+            frozen: vp.frozen_rows,
+        };
+        let range = vp.visible(m, input.layout, input.sheet.size());
 
         // Screen position of a cell's top-left corner.
-        let cell_x = |c: u32| f(m.gutter_width + input.layout.x(Col(c)) - input.viewport.scroll_x);
-        let cell_y =
-            |r: u32| f(m.header_height + f64::from(r) * m.row_height - input.viewport.scroll_y);
+        let cell_x = |c: u32| f(m.gutter_width + input.layout.x(Col(c)) - vp.scroll_x);
+        let cell_y = |r: u32| f(m.header_height + vp.row_y(Row(r), m));
         let rh = f(m.row_height);
+
+        if !range.pinned.is_empty() {
+            self.push_quad([gx, hy, sw, split - hy], t.pinned_bg, bands.cells);
+        }
 
         // Cursor cell fill.
         let (cur_r, cur_c) = (input.cursor.row.0, input.cursor.col.0);
         let cur_w = f(input.layout.width(input.cursor.col));
         let cur_rect = [cell_x(cur_c), cell_y(cur_r), cur_w, rh];
-        self.push_quad(cur_rect, input.theme.cursor_fill, cells_clip);
+        let cur_clip = bands.for_row(cur_r);
+        self.push_quad(cur_rect, t.cursor_fill, cur_clip);
 
-        // Grid lines: one per visible column / row boundary.
+        // Grid lines: one per visible column / row boundary, ending at the
+        // last row.
         let line = 1.0;
+        let data_bottom = range
+            .rows
+            .clone()
+            .last()
+            .or_else(|| range.pinned.clone().last())
+            .map_or(hy, |r| cell_y(r) + rh);
         for c in range.cols.clone() {
             let x = cell_x(c) + f(input.layout.width(Col(c))) - line;
-            self.push_quad([x, hy, line, sh], input.theme.grid_line, cells_clip);
+            self.push_quad([x, hy, line, data_bottom - hy], t.grid_line, bands.cells);
         }
-        for r in range.rows.clone() {
+        for r in range.pinned.clone().chain(range.rows.clone()) {
             let y = cell_y(r) + rh - line;
-            self.push_quad([gx, y, sw, line], input.theme.grid_line, cells_clip);
+            self.push_quad([gx, y, sw, line], t.grid_line, bands.for_row(r));
         }
 
-        self.build_cells(input, &range, cells_clip, cell_x, cell_y);
+        for rows in [range.pinned.clone(), range.rows.clone()] {
+            self.build_cells(input, (rows, range.cols.clone()), bands, cell_x, cell_y);
+        }
+        if !range.pinned.is_empty() {
+            self.push_quad([gx, split - 1.0, sw, 1.0], t.pinned_rule, bands.cells);
+        }
 
         // Cursor border (2px), drawn over grid lines and spill masks.
-        self.push_border(cur_rect, 2.0, input.theme.cursor_border, cells_clip);
+        self.push_border(cur_rect, 2.0, t.cursor_border, cur_clip);
 
-        self.build_headers(input, &range, cell_x, cell_y);
+        self.build_headers(input, &range, bands, cell_x, cell_y);
         self.build_status(input);
     }
 
@@ -150,21 +207,22 @@ impl Scene {
     fn build_cells<S: CellSource>(
         &mut self,
         input: &FrameInput<'_, S>,
-        range: &geisty_core::VisibleRange,
-        cells_clip: Clip,
+        (rows, cols): (Range<u32>, Range<u32>),
+        bands: Bands,
         cell_x: impl Fn(u32) -> f32,
         cell_y: impl Fn(u32) -> f32,
     ) {
-        if range.cols.is_empty() {
+        if cols.is_empty() {
             return;
         }
         let m = input.metrics;
         let (pad, rh) = (f(m.cell_padding), f(m.row_height));
         let width = |c: u32| f(input.layout.width(Col(c)));
-        for r in range.rows.clone() {
+        for r in rows {
             let (row, y) = (Row(r), cell_y(r));
-            let mut c = spill_origin(input.sheet, row, range.cols.start);
-            while c < range.cols.end {
+            let band = bands.for_row(r);
+            let mut c = spill_origin(input.sheet, row, cols.start);
+            while c < cols.end {
                 let mut text = std::mem::take(&mut self.scratch);
                 text.clear();
                 let align = input.sheet.write_cell(row, Col(c), &mut text);
@@ -175,17 +233,21 @@ impl Scene {
                     if align == Align::Left {
                         let needed = x + pad + input.glyphs.measure(&text) + pad;
                         while right < needed
-                            && next < range.cols.end
+                            && next < cols.end
                             && input.sheet.is_empty(row, Col(next))
                         {
                             let mask = [right - 1.0, y, 1.0, rh - 1.0];
-                            self.push_quad(mask, input.theme.background, cells_clip);
+                            let bg = if r < bands.frozen {
+                                input.theme.pinned_bg
+                            } else {
+                                input.theme.background
+                            };
+                            self.push_quad(mask, bg, band);
                             right += width(next);
                             next += 1;
                         }
                     }
-                    let clip =
-                        cells_clip.intersect(Clip([x + pad / 2.0, y, right - pad / 2.0, y + rh]));
+                    let clip = band.intersect(Clip([x + pad / 2.0, y, right - pad / 2.0, y + rh]));
                     self.push_text(&text, align, [x + pad, y, w - 2.0 * pad, rh], input, clip);
                 }
                 self.scratch = text;
@@ -198,6 +260,7 @@ impl Scene {
         &mut self,
         input: &FrameInput<'_, S>,
         range: &geisty_core::VisibleRange,
+        bands: Bands,
         cell_x: impl Fn(u32) -> f32,
         cell_y: impl Fn(u32) -> f32,
     ) {
@@ -207,7 +270,7 @@ impl Scene {
         let (gx, hy, rh) = (f(m.gutter_width), f(m.header_height), f(m.row_height));
         let status_h = f(status_height(m));
         let header_clip = Clip([gx, 0.0, sw, hy]);
-        let gutter_clip = Clip([0.0, hy, gx, sh - status_h]);
+        let gutter = |band: Clip| Clip([0.0, band.0[1], gx, band.0[3]]);
         let everything = Clip([0.0, 0.0, sw, sh]);
 
         self.push_quad([0.0, 0.0, sw, hy], t.header_bg, everything);
@@ -222,7 +285,7 @@ impl Scene {
         self.push_quad(
             [0.0, cell_y(cur_r), gx, rh],
             t.header_active_bg,
-            gutter_clip,
+            gutter(bands.for_row(cur_r)),
         );
         self.push_quad([gx - 1.0, 0.0, 1.0, sh - status_h], t.grid_line, everything);
         self.push_quad([0.0, hy - 1.0, sw, 1.0], t.grid_line, everything);
@@ -238,7 +301,7 @@ impl Scene {
             self.push_line(&text, [x, 0.0, hy], input, t.header_text, clip);
         }
         let pad = f(m.cell_padding);
-        for r in range.rows.clone() {
+        for r in range.pinned.clone().chain(range.rows.clone()) {
             text.clear();
             Row(r).write_name(&mut text);
             let tw = input.glyphs.measure(&text);
@@ -247,7 +310,7 @@ impl Scene {
                 [gx - pad - tw, cell_y(r), rh],
                 input,
                 t.header_text,
-                gutter_clip,
+                gutter(bands.for_row(r)),
             );
         }
         self.scratch = text;
@@ -263,20 +326,23 @@ impl Scene {
         let pad = f(m.cell_padding) * 2.0;
         self.push_quad([0.0, y, sw, h], t.status_bg, clip);
 
-        let mut text = std::mem::take(&mut self.scratch);
-        text.clear();
-        input.cursor.col.write_name(&mut text);
-        input.cursor.row.write_name(&mut text);
-        self.push_line(&text, [pad, y, h], input, t.status_text, clip);
         let tw = input.glyphs.measure(input.status_right);
+        let right_x = sw - pad - tw;
         self.push_line(
             input.status_right,
-            [sw - pad - tw, y, h],
+            [right_x, y, h],
             input,
             t.status_text,
             clip,
         );
-        self.scratch = text;
+        let left_clip = clip.intersect(Clip([0.0, y, right_x - pad, sh]));
+        self.push_line(
+            input.status_left,
+            [pad, y, h],
+            input,
+            t.status_text,
+            left_clip,
+        );
     }
 
     /// Lays out `text` in `box_` (`x, y, w, h`) with the given alignment.
@@ -309,7 +375,14 @@ impl Scene {
         let baseline = (y + (h - (g.ascent + g.descent)) / 2.0 + g.ascent).round();
         let mut pen = x;
         for ch in text.chars() {
-            let info = g.get(ch);
+            let info = if let Some(info) = g.get(ch) {
+                info
+            } else {
+                if !self.missing.contains(&ch) {
+                    self.missing.push(ch);
+                }
+                g.get_or_fallback(ch)
+            };
             if pen >= clip.0[2] {
                 break;
             }
@@ -411,10 +484,9 @@ mod tests {
                 layout: ColumnLayout::uniform(20, 100.0),
                 metrics,
                 viewport: Viewport {
-                    scroll_x: 0.0,
-                    scroll_y: 0.0,
                     width: w,
                     height: h,
+                    ..Viewport::default()
                 },
                 glyphs: GlyphTable::monospace(8.0, 10.0, 4.0),
             }
@@ -431,6 +503,7 @@ mod tests {
                 glyphs: &self.glyphs,
                 theme: &Theme::DARK,
                 surface,
+                status_left: "A1",
                 status_right: "ok",
             });
             scene
@@ -477,6 +550,7 @@ mod tests {
             glyphs: &fx.glyphs,
             theme: &Theme::DARK,
             surface: [640.0, 200.0],
+            status_left: "",
             status_right: "",
         });
         scene
@@ -541,6 +615,55 @@ mod tests {
         let scene = build_cells(&Cells(vec![(0, 0, LONG, Align::Left)]), 100.0);
         let (lo, hi) = row0_text_extent(&scene);
         assert_eq!((lo, hi), (40.0, 44.0 + 192.0 - 100.0));
+    }
+
+    #[test]
+    fn pinned_header_row_stays_on_top_while_rows_scroll() {
+        let mut fx = Fixture::new([840.0, 440.0]);
+        fx.viewport.frozen_rows = 1;
+        fx.viewport.scroll_y = 2000.0; // 100 rows down
+        let scene = fx.build(Cursor::new(0, 0), [840.0, 440.0]);
+        let text = Theme::DARK.text;
+        // Row 0's id "1" is right-aligned in A1 at the top of the cell area...
+        let pinned: Vec<_> = scene
+            .glyphs
+            .iter()
+            .filter(|g| g.color == text && g.rect[1] < 40.0)
+            .collect();
+        assert!(!pinned.is_empty(), "pinned row is drawn");
+        assert!(
+            pinned.iter().all(|g| g.rect[1] >= 20.0),
+            "below the column header"
+        );
+        // ...and no scrolling row draws over it.
+        let overlapping = scene
+            .glyphs
+            .iter()
+            .filter(|g| g.color == text && g.rect[1] < 40.0 && g.rect[1] + g.rect[3] > 40.0)
+            .count();
+        assert_eq!(overlapping, 0);
+        assert!(
+            scene
+                .quads
+                .iter()
+                .any(|q| q.color == Theme::DARK.pinned_rule)
+        );
+    }
+
+    #[test]
+    fn missing_glyphs_are_reported_once_and_drawn_as_question_marks() {
+        let cells = Cells(vec![(0, 0, "é é", Align::Left), (1, 0, "日", Align::Left)]);
+        let scene = build_cells(&cells, 0.0);
+        assert_eq!(scene.missing, vec!['é', '日']);
+        assert_eq!(
+            scene
+                .glyphs
+                .iter()
+                .filter(|g| g.color == Theme::DARK.text)
+                .count(),
+            4,
+            "each is still drawn, as '?' (the test font draws spaces too)"
+        );
     }
 
     #[test]
@@ -636,6 +759,7 @@ mod tests {
             glyphs: &fx.glyphs,
             theme: &Theme::DARK,
             surface: [840.0, 440.0],
+            status_left: "A1",
             status_right: "ok",
         };
         scene.build(&input);

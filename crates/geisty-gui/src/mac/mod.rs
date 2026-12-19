@@ -4,5 +4,6 @@
 mod app;
 mod atlas;
 mod renderer;
+mod view;
 
 pub use app::run;
