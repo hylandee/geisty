@@ -171,6 +171,10 @@ Joins, pivots and shell pipes come later.
 - Alignment and column widths.
 - Frozen rows and columns.
 - Per-cell text colour, background colour and bold.
+- **Font:** SF Mono (the system monospaced font) by default, so digits line up.
+- **Long text** spills right into empty neighbouring cells, hiding the grid
+  lines it crosses, and stops at the next non-empty cell. Numbers never
+  spill; they are clipped to their cell.
 
 Formatting never changes stored values or CSV output.
 

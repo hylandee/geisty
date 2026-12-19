@@ -11,6 +11,22 @@ publish.workspace = true
 [dependencies]
 geisty-core.workspace = true
 geisty-vim.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-app-kit.workspace = true
+objc2-metal.workspace = true
+objc2-quartz-core.workspace = true
+objc2-core-text.workspace = true
+objc2-core-graphics.workspace = true
+objc2-core-foundation.workspace = true
+block2.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "scene"
+harness = false
 
 [lints]
 workspace = true

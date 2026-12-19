@@ -14,7 +14,7 @@ jobs:
     name: fmt, clippy, test
     runs-on: macos-15 # Apple Silicon, the only platform geisty targets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install pinned toolchain (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -24,6 +24,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test --workspace --all-features
+      - name: Benchmarks compile and run once (smoke test)
+        run: cargo bench --workspace -- --test
       - name: Docs build without warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -33,5 +35,5 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
