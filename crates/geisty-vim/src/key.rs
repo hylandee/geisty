@@ -27,11 +27,13 @@ pub enum Key {
     Backspace,
     /// Tab.
     Tab,
+    /// Command plus a lowercase letter (Cmd-C, Cmd-V).
+    Cmd(char),
 }
 
 /// Parses vim key notation such as `"3j<C-d>gg<Esc>"` into keys.
 ///
-/// Supported names: `<C-x>`, `<Esc>`, `<Up>`, `<Down>`, `<Left>`, `<Right>`,
+/// Supported names: `<C-x>`, `<D-x>` (Command), `<Esc>`, `<Up>`, `<Down>`, `<Left>`, `<Right>`,
 /// `<PageUp>`, `<PageDown>`, `<CR>`, `<BS>`, `<Tab>`, `<lt>` (a literal `<`). Unknown `<...>` names
 /// panic, since this is used for tests and config with fixed input.
 pub fn parse_keys(notation: &str) -> Vec<Key> {
@@ -54,12 +56,14 @@ pub fn parse_keys(notation: &str) -> Vec<Key> {
 
 fn named_key(name: &str) -> Option<Key> {
     let lower = name.to_ascii_lowercase();
-    if let Some(ch) = lower.strip_prefix("c-") {
-        let mut chars = ch.chars();
-        return match (chars.next(), chars.next()) {
-            (Some(c), None) => Some(Key::Ctrl(c)),
-            _ => None,
-        };
+    for (prefix, make) in [("c-", Key::Ctrl as fn(char) -> Key), ("d-", Key::Cmd)] {
+        if let Some(ch) = lower.strip_prefix(prefix) {
+            let mut chars = ch.chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(make(c)),
+                _ => None,
+            };
+        }
     }
     Some(match lower.as_str() {
         "esc" => Key::Esc,
@@ -104,8 +108,8 @@ mod tests {
     #[test]
     fn parses_editing_keys() {
         assert_eq!(
-            parse_keys("<CR><BS><Tab>"),
-            vec![Key::Enter, Key::Backspace, Key::Tab]
+            parse_keys("<CR><BS><Tab><D-v>"),
+            vec![Key::Enter, Key::Backspace, Key::Tab, Key::Cmd('v')]
         );
     }
 

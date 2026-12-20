@@ -1,12 +1,94 @@
-//! Normal mode: counts, pending prefixes (`g`) and dispatch to motions.
-
-use geisty_core::Cursor;
-use geisty_core::csv::HeaderRow;
+//! The normal-mode key parser: counts, registers, operators, text objects
+//! and prefixes, turned into complete [`Command`]s.
 
 use crate::key::Key;
-use crate::motion::{Motion, MotionContext, apply_motion};
+use crate::motion::Motion;
+use crate::register::Registers;
 
-/// What a completed key sequence asks the editor to do.
+/// An operator waiting for what to act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operator {
+    /// `d`: delete rows or columns, or clear cells.
+    Delete,
+    /// `y`: copy.
+    Yank,
+    /// `c`: clear, then edit.
+    Change,
+}
+
+/// What an operator acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The cells a motion moves over: whole rows for vertical motions, cells
+    /// in the row for horizontal ones.
+    Motion(Motion),
+    /// Whole rows from the cursor down: `dd`, `yy`, `cc`, `dir`, `dar`.
+    Rows,
+    /// Whole columns from the cursor right: `dc`, `yc`, `dic`, `dac`.
+    Cols,
+    /// The block of data around the cursor: `dip`, `yap`.
+    Block,
+}
+
+/// Which kind of visual selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualKind {
+    /// `v` or Ctrl-v: a rectangle of cells.
+    Cells,
+    /// `V`: whole rows.
+    Rows,
+}
+
+/// Commands that are neither motions nor operators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// `x`: clear cells from the cursor right.
+    ClearCell,
+    /// `D`: clear to the end of the row.
+    ClearToEnd,
+    /// `C`: clear to the end of the row and edit.
+    ChangeToEnd,
+    /// `s`: clear the cell and edit.
+    Substitute,
+    /// `S`: clear the row and edit.
+    ChangeRow,
+    /// `i`: edit the cell, caret at the start.
+    Insert,
+    /// `a`: edit the cell, caret at the end.
+    Append,
+    /// `o`: new row below, and edit.
+    OpenBelow,
+    /// `O`: new row above, and edit.
+    OpenAbove,
+    /// `p`: put after the cursor.
+    PutAfter,
+    /// `P`: put before the cursor.
+    PutBefore,
+    /// `u`.
+    Undo,
+    /// Ctrl-r.
+    Redo,
+    /// `g-`: back one state in time.
+    Earlier,
+    /// `g+`: forward one state in time.
+    Later,
+    /// `.`: repeat the last change.
+    Repeat,
+    /// `v`, `V`, Ctrl-v.
+    Visual(VisualKind),
+    /// Ctrl-o.
+    JumpBack,
+    /// Ctrl-i or Tab.
+    JumpForward,
+    /// Cmd-C: copy to the system clipboard.
+    Copy,
+    /// Cmd-X: cut to the system clipboard.
+    Cut,
+    /// Cmd-V: paste from the system clipboard.
+    Paste,
+}
+
+/// A complete normal-mode command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Move the cursor.
@@ -16,315 +98,362 @@ pub enum Command {
         /// The typed count, if any.
         count: Option<u32>,
     },
+    /// An operator and what it acts on.
+    Operate {
+        /// The operator.
+        op: Operator,
+        /// What it acts on.
+        target: Target,
+        /// Both counts multiplied (`2d3j` is 6), if any was typed.
+        count: Option<u32>,
+    },
+    /// Anything else.
+    Act {
+        /// The action.
+        action: Action,
+        /// The typed count, if any.
+        count: Option<u32>,
+    },
 }
 
-/// Normal-mode key parser. Holds partially typed input (a count, a `g`
-/// prefix) between key presses.
+/// The motion a key stands for, outside of prefixes.
+pub fn motion_for(key: Key) -> Option<Motion> {
+    Some(match key {
+        Key::Char('h') | Key::Left => Motion::Left,
+        Key::Char('l') | Key::Right => Motion::Right,
+        Key::Char('k') | Key::Up => Motion::Up,
+        Key::Char('j') | Key::Down => Motion::Down,
+        Key::Char('0') => Motion::FirstCol,
+        Key::Char('^') => Motion::FirstNonEmpty,
+        Key::Char('$') => Motion::LastCol,
+        Key::Char('w') => Motion::RunStartForward,
+        Key::Char('b') => Motion::RunStartBackward,
+        Key::Char('e') => Motion::RunEndForward,
+        Key::Char('}') => Motion::DataEdgeDown,
+        Key::Char('{') => Motion::DataEdgeUp,
+        Key::Char('H') => Motion::ScreenTop,
+        Key::Char('M') => Motion::ScreenMiddle,
+        Key::Char('L') => Motion::ScreenBottom,
+        Key::Char('G') => Motion::LastRow,
+        Key::Ctrl('d') => Motion::HalfPageDown,
+        Key::Ctrl('u') => Motion::HalfPageUp,
+        Key::Ctrl('f') | Key::PageDown => Motion::PageDown,
+        Key::Ctrl('b') | Key::PageUp => Motion::PageUp,
+        _ => return None,
+    })
+}
+
+fn action_for(key: Key) -> Option<Action> {
+    Some(match key {
+        Key::Char('x') => Action::ClearCell,
+        Key::Char('D') => Action::ClearToEnd,
+        Key::Char('C') => Action::ChangeToEnd,
+        Key::Char('s') => Action::Substitute,
+        Key::Char('S') => Action::ChangeRow,
+        Key::Char('i') => Action::Insert,
+        Key::Char('a') => Action::Append,
+        Key::Char('o') => Action::OpenBelow,
+        Key::Char('O') => Action::OpenAbove,
+        Key::Char('p') => Action::PutAfter,
+        Key::Char('P') => Action::PutBefore,
+        Key::Char('u') => Action::Undo,
+        Key::Ctrl('r') => Action::Redo,
+        Key::Char('.') => Action::Repeat,
+        Key::Char('v') | Key::Ctrl('v') => Action::Visual(VisualKind::Cells),
+        Key::Char('V') => Action::Visual(VisualKind::Rows),
+        Key::Ctrl('o') => Action::JumpBack,
+        Key::Tab | Key::Ctrl('i') => Action::JumpForward,
+        Key::Cmd('c') => Action::Copy,
+        Key::Cmd('x') => Action::Cut,
+        Key::Cmd('v') => Action::Paste,
+        _ => return None,
+    })
+}
+
+/// Normal-mode key parser. Holds partially typed input between key presses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NormalMode {
     count: Option<u32>,
+    register: Option<char>,
+    awaiting_register: bool,
+    op: Option<Operator>,
+    op_count: Option<u32>,
     pending_g: bool,
+    /// `i` or `a` typed after an operator.
+    object: bool,
 }
 
 impl NormalMode {
     /// Feeds one key. Returns a command once a sequence completes; unknown
     /// sequences are discarded, as in vim.
     pub fn feed(&mut self, key: Key) -> Option<Command> {
-        if let Key::Char(d @ '0'..='9') = key
-            && (d != '0' || self.count.is_some())
-            && !self.pending_g
-        {
-            let digit = d.to_digit(10).expect("matched an ASCII digit");
-            self.count = Some(
-                self.count
-                    .unwrap_or(0)
-                    .saturating_mul(10)
-                    .saturating_add(digit),
-            );
+        if key == Key::Esc {
+            *self = Self::default();
             return None;
         }
-
-        let motion = if self.pending_g {
+        if self.awaiting_register {
+            self.awaiting_register = false;
+            match key {
+                Key::Char(c) if Registers::is_name(c) => self.register = Some(c),
+                _ => self.reset(),
+            }
+            return None;
+        }
+        if self.object {
+            let target = match key {
+                Key::Char('r') => Some(Target::Rows),
+                Key::Char('c') => Some(Target::Cols),
+                Key::Char('p') => Some(Target::Block),
+                _ => None,
+            };
+            return target.and_then(|t| self.operate(t));
+        }
+        if let Key::Char(d @ '0'..='9') = key
+            && !self.pending_g
+        {
+            let slot = if self.op.is_some() {
+                &mut self.op_count
+            } else {
+                &mut self.count
+            };
+            if d != '0' || slot.is_some() {
+                let digit = d.to_digit(10).expect("matched an ASCII digit");
+                *slot = Some(slot.unwrap_or(0).saturating_mul(10).saturating_add(digit));
+                return None;
+            }
+        }
+        if self.pending_g {
             self.pending_g = false;
-            match key {
-                Key::Char('g') => Some(Motion::FirstRow),
-                _ => None,
-            }
-        } else {
-            match key {
-                Key::Char('g') => {
-                    self.pending_g = true;
-                    return None;
+            return match key {
+                Key::Char('g') => self.motion(Motion::FirstRow),
+                Key::Char('-') if self.op.is_none() => Some(self.act(Action::Earlier)),
+                Key::Char('+') if self.op.is_none() => Some(self.act(Action::Later)),
+                _ => {
+                    self.reset();
+                    None
                 }
-                Key::Char('h') | Key::Left => Some(Motion::Left),
-                Key::Char('l') | Key::Right => Some(Motion::Right),
-                Key::Char('k') | Key::Up => Some(Motion::Up),
-                Key::Char('j') | Key::Down => Some(Motion::Down),
-                Key::Char('0') => Some(Motion::FirstCol),
-                Key::Char('^') => Some(Motion::FirstNonEmpty),
-                Key::Char('$') => Some(Motion::LastCol),
-                Key::Char('w') => Some(Motion::RunStartForward),
-                Key::Char('b') => Some(Motion::RunStartBackward),
-                Key::Char('e') => Some(Motion::RunEndForward),
-                Key::Char('}') => Some(Motion::DataEdgeDown),
-                Key::Char('{') => Some(Motion::DataEdgeUp),
-                Key::Char('H') => Some(Motion::ScreenTop),
-                Key::Char('M') => Some(Motion::ScreenMiddle),
-                Key::Char('L') => Some(Motion::ScreenBottom),
-                Key::Char('G') => Some(Motion::LastRow),
-                Key::Ctrl('d') => Some(Motion::HalfPageDown),
-                Key::Ctrl('u') => Some(Motion::HalfPageUp),
-                Key::Ctrl('f') | Key::PageDown => Some(Motion::PageDown),
-                Key::Ctrl('b') | Key::PageUp => Some(Motion::PageUp),
-                _ => None,
-            }
-        };
-        let count = self.count.take();
-        motion.map(|motion| Command::Move { motion, count })
-    }
-
-    /// Whether a count or prefix is partially typed (shown in the status line).
-    pub fn is_pending(&self) -> bool {
-        self.count.is_some() || self.pending_g
-    }
-}
-
-/// What a key press changed, for the editor to act on.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// Nothing visible changed.
-    None,
-    /// The cursor moved.
-    Moved,
-    /// The command line opened, closed or changed.
-    CommandLine,
-    /// An ex command the editor must carry out.
-    Run(ExCommand),
-    /// A message for the status line, such as an error.
-    Message(String),
-}
-
-/// Ex commands that act outside the cursor, carried out by the editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExCommand {
-    /// `:q`: close the window.
-    Quit,
-    /// `:set header` / `:set noheader`.
-    SetHeader(HeaderRow),
-}
-
-/// The editor state driven by keys: mode plus cursor.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Vim {
-    /// Normal-mode parser state.
-    pub normal: NormalMode,
-    /// The cursor.
-    pub cursor: Cursor,
-    /// The `:` command line being typed, if open.
-    command_line: Option<String>,
-}
-
-impl Vim {
-    /// Handles one key.
-    pub fn handle(&mut self, key: Key, ctx: &MotionContext<'_>) -> Effect {
-        if self.command_line.is_some() {
-            return self.command_key(key, ctx);
-        }
-        if key == Key::Char(':') && !self.normal.pending_g {
-            self.normal = NormalMode::default();
-            self.command_line = Some(String::new());
-            return Effect::CommandLine;
-        }
-        match self.normal.feed(key) {
-            Some(Command::Move { motion, count }) => {
-                self.move_to(apply_motion(self.cursor, motion, count, ctx))
-            }
-            None => Effect::None,
-        }
-    }
-
-    /// The command line's text (without the `:`), if it is open.
-    pub fn command_line(&self) -> Option<&str> {
-        self.command_line.as_deref()
-    }
-
-    fn move_to(&mut self, next: Cursor) -> Effect {
-        let moved = next != self.cursor;
-        self.cursor = next;
-        if moved { Effect::Moved } else { Effect::None }
-    }
-
-    fn command_key(&mut self, key: Key, ctx: &MotionContext<'_>) -> Effect {
-        let Some(line) = self.command_line.as_mut() else {
-            return Effect::None;
-        };
-        match key {
-            Key::Char(c) => line.push(c),
-            Key::Backspace => {
-                if line.pop().is_none() {
-                    self.command_line = None;
-                }
-            }
-            Key::Ctrl('u') => line.clear(),
-            Key::Esc | Key::Ctrl('c') => self.command_line = None,
-            Key::Enter => {
-                let text = self.command_line.take().unwrap_or_default();
-                return self.run(text.trim(), ctx);
-            }
-            _ => return Effect::None,
-        }
-        Effect::CommandLine
-    }
-
-    fn run(&mut self, text: &str, ctx: &MotionContext<'_>) -> Effect {
-        if text.is_empty() {
-            return Effect::CommandLine;
-        }
-        if let Ok(line) = text.parse::<u32>() {
-            let next = apply_motion(self.cursor, Motion::FirstRow, Some(line.max(1)), ctx);
-            return match self.move_to(next) {
-                Effect::None => Effect::CommandLine,
-                e => e,
             };
         }
-        let mut words = text.split_whitespace();
-        let command = match (words.next(), words.next(), words.next()) {
-            (Some("q" | "q!" | "quit" | "quit!" | "qa" | "qa!"), None, _) => ExCommand::Quit,
-            (Some("set" | "se"), Some("header"), None) => ExCommand::SetHeader(HeaderRow::Present),
-            (Some("set" | "se"), Some("noheader"), None) => ExCommand::SetHeader(HeaderRow::Absent),
-            _ => return Effect::Message(format!("Not an editor command: {text}")),
+        if key == Key::Char('g') {
+            self.pending_g = true;
+            return None;
+        }
+        if let Some(op) = self.op {
+            return self.after_operator(op, key);
+        }
+        let op = match key {
+            Key::Char('d') => Some(Operator::Delete),
+            Key::Char('y') => Some(Operator::Yank),
+            Key::Char('c') => Some(Operator::Change),
+            _ => None,
         };
-        Effect::Run(command)
+        if op.is_some() {
+            self.op = op;
+            return None;
+        }
+        if key == Key::Char('"') {
+            self.awaiting_register = true;
+            return None;
+        }
+        if let Some(m) = motion_for(key) {
+            return self.motion(m);
+        }
+        if let Some(a) = action_for(key) {
+            return Some(self.act(a));
+        }
+        self.reset();
+        None
+    }
+
+    /// The key after an operator: the same key again, `c`, a text object
+    /// or a motion.
+    fn after_operator(&mut self, op: Operator, key: Key) -> Option<Command> {
+        let same = matches!(
+            (op, key),
+            (Operator::Delete, Key::Char('d'))
+                | (Operator::Yank, Key::Char('y'))
+                | (Operator::Change, Key::Char('c'))
+        );
+        if same {
+            return self.operate(Target::Rows);
+        }
+        match key {
+            Key::Char('c') => self.operate(Target::Cols),
+            Key::Char('i' | 'a') => {
+                self.object = true;
+                None
+            }
+            key => {
+                if let Some(m) = motion_for(key) {
+                    self.motion(m)
+                } else {
+                    self.reset();
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether a count, register, operator or prefix is partially typed.
+    pub fn is_pending(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// The register named with `"x` for the command just completed (or
+    /// being typed), taking it.
+    pub fn take_register(&mut self) -> Option<char> {
+        self.register.take()
+    }
+
+    /// The count typed so far, taking it (used by visual mode, whose
+    /// operators act on the selection rather than a motion).
+    pub fn take_count(&mut self) -> Option<u32> {
+        self.count.take()
+    }
+
+    /// Forgets partially typed input, keeping a `"x` register.
+    fn reset(&mut self) {
+        *self = Self {
+            register: self.register,
+            ..Self::default()
+        };
+    }
+
+    fn total_count(&self) -> Option<u32> {
+        match (self.count, self.op_count) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(1).saturating_mul(b.unwrap_or(1))),
+        }
+    }
+
+    fn motion(&mut self, motion: Motion) -> Option<Command> {
+        if self.op.is_some() {
+            return self.operate(Target::Motion(motion));
+        }
+        let count = self.total_count();
+        self.reset();
+        Some(Command::Move { motion, count })
+    }
+
+    fn operate(&mut self, target: Target) -> Option<Command> {
+        let op = self.op?;
+        let count = self.total_count();
+        self.reset();
+        Some(Command::Operate { op, target, count })
+    }
+
+    fn act(&mut self, action: Action) -> Command {
+        let count = self.total_count();
+        self.reset();
+        Command::Act { action, count }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use geisty_core::Row;
-
     use super::*;
     use crate::key::parse_keys;
-    use crate::testing::Picture;
 
-    /// A 1000 x 26 sheet of full cells.
-    fn full() -> Picture {
-        Picture::new(&format!("{}\n", "x".repeat(26)).repeat(1000))
-    }
-
-    fn run(sheet: &Picture, vim: &mut Vim, keys: &str) -> Vec<Effect> {
-        let ctx = MotionContext {
-            sheet,
-            top_row: Row(0),
-            page_rows: 20,
-        };
-        parse_keys(keys)
+    fn parse(keys: &str) -> (Vec<Command>, Option<char>) {
+        let mut n = NormalMode::default();
+        let commands = parse_keys(keys)
             .into_iter()
-            .map(|k| vim.handle(k, &ctx))
-            .collect()
+            .filter_map(|k| n.feed(k))
+            .collect();
+        (commands, n.take_register())
     }
 
-    /// Starts at `start`, types `keys`, and asserts the cursor ends at `expected`.
-    #[track_caller]
-    fn assert_keys(start: (u32, u32), keys: &str, expected: (u32, u32)) {
-        let mut vim = Vim {
-            cursor: Cursor::new(start.0, start.1),
-            ..Vim::default()
-        };
-        run(&full(), &mut vim, keys);
+    fn one(keys: &str) -> Command {
+        let (commands, _) = parse(keys);
+        assert_eq!(commands.len(), 1, "{keys:?} gave {commands:?}");
+        commands[0]
+    }
+
+    #[test]
+    fn motions_and_counts() {
         assert_eq!(
-            (vim.cursor.row.0, vim.cursor.col.0),
-            expected,
-            "keys {keys:?} from {start:?}"
+            one("12j"),
+            Command::Move {
+                motion: Motion::Down,
+                count: Some(12)
+            }
+        );
+        assert_eq!(
+            one("0"),
+            Command::Move {
+                motion: Motion::FirstCol,
+                count: None
+            }
         );
     }
 
     #[test]
-    fn hjkl_move_one_cell() {
-        assert_keys((5, 5), "h", (5, 4));
-        assert_keys((5, 5), "l", (5, 6));
-        assert_keys((5, 5), "k", (4, 5));
-        assert_keys((5, 5), "j", (6, 5));
+    fn operators_take_motions_doubles_and_objects() {
+        let op = |op, target, count| Command::Operate { op, target, count };
+        assert_eq!(one("dd"), op(Operator::Delete, Target::Rows, None));
+        assert_eq!(one("2y3y"), op(Operator::Yank, Target::Rows, Some(6)));
+        assert_eq!(one("cc"), op(Operator::Change, Target::Rows, None));
+        assert_eq!(one("dc"), op(Operator::Delete, Target::Cols, None));
+        assert_eq!(one("y2c"), op(Operator::Yank, Target::Cols, Some(2)));
+        assert_eq!(one("dir"), op(Operator::Delete, Target::Rows, None));
+        assert_eq!(one("yac"), op(Operator::Yank, Target::Cols, None));
+        assert_eq!(one("yip"), op(Operator::Yank, Target::Block, None));
+        assert_eq!(
+            one("dgg"),
+            op(Operator::Delete, Target::Motion(Motion::FirstRow), None)
+        );
+        assert_eq!(
+            one("c$"),
+            op(Operator::Change, Target::Motion(Motion::LastCol), None)
+        );
+        assert_eq!(
+            one("d0"),
+            op(Operator::Delete, Target::Motion(Motion::FirstCol), None)
+        );
     }
 
     #[test]
-    fn arrows_match_hjkl() {
-        assert_keys((5, 5), "<Left><Down><Down><Right><Up>", (6, 5));
+    fn unknown_sequences_are_discarded() {
+        assert_eq!(parse("dzj").0.len(), 1, "dz is dropped, j still moves");
+        assert_eq!(parse("diz").0.len(), 0);
+        assert_eq!(parse("gxj").0.len(), 1);
     }
 
     #[test]
-    fn counts_repeat_motions() {
-        assert_keys((0, 0), "3j", (3, 0));
-        assert_keys((0, 0), "12l", (0, 12));
-        assert_keys((0, 0), "10j", (10, 0));
+    fn registers_prefix_commands() {
+        let mut n = NormalMode::default();
+        for k in parse_keys("\"ay") {
+            assert_eq!(n.feed(k), None);
+        }
+        assert_eq!(
+            n.feed(Key::Char('y')),
+            Some(Command::Operate {
+                op: Operator::Yank,
+                target: Target::Rows,
+                count: None
+            })
+        );
+        assert_eq!(n.take_register(), Some('a'));
+        assert_eq!(parse("\"!p").1, None, "not a register name");
     }
 
     #[test]
-    fn motions_stop_at_grid_edges() {
-        assert_keys((0, 0), "hk", (0, 0));
-        assert_keys((0, 0), "5000j", (999, 0));
-        assert_keys((0, 0), "99l", (0, 25));
-    }
-
-    #[test]
-    fn zero_is_first_column_unless_part_of_a_count() {
-        assert_keys((4, 10), "0", (4, 0));
-        assert_keys((0, 0), "20j", (20, 0));
-    }
-
-    #[test]
-    fn dollar_goes_to_last_column() {
-        assert_keys((4, 3), "$", (4, 25));
-    }
-
-    #[test]
-    fn gg_and_g_jump_rows() {
-        assert_keys((500, 3), "gg", (0, 3));
-        assert_keys((5, 3), "G", (999, 3));
-        assert_keys((0, 3), "42G", (41, 3));
-        assert_keys((0, 3), "42gg", (41, 3));
-        assert_keys((0, 3), "5000G", (999, 3));
-    }
-
-    #[test]
-    fn unknown_g_sequence_is_discarded() {
-        assert_keys((5, 5), "gxj", (6, 5));
-    }
-
-    #[test]
-    fn escape_discards_pending_count() {
-        assert_keys((0, 0), "5<Esc>j", (1, 0));
-    }
-
-    #[test]
-    fn page_motions_use_screen_height() {
-        assert_keys((0, 0), "<C-d>", (10, 0));
-        assert_keys((50, 0), "<C-u>", (40, 0));
-        assert_keys((0, 0), "<C-f>", (20, 0));
-        assert_keys((50, 0), "<C-b>", (30, 0));
-        assert_keys((0, 0), "2<C-f><PageDown>", (60, 0));
-    }
-
-    #[test]
-    fn huge_counts_saturate_instead_of_overflowing() {
-        assert_keys((0, 0), "99999999999999j", (999, 0));
-    }
-
-    #[test]
-    fn data_motions_take_counts() {
-        let sheet = Picture::new("x.x.x.x.x");
-        let mut vim = Vim::default();
-        run(&sheet, &mut vim, "3w");
-        assert_eq!(vim.cursor, Cursor::new(0, 6));
-        run(&sheet, &mut vim, "2b");
-        assert_eq!(vim.cursor, Cursor::new(0, 2));
-    }
-
-    #[test]
-    fn empty_grid_keeps_cursor_at_origin() {
-        let sheet = Picture::new("");
-        let mut vim = Vim::default();
-        run(&sheet, &mut vim, "jjlG$w}");
-        assert_eq!(vim.cursor, Cursor::new(0, 0));
+    fn actions() {
+        let act = |action| Command::Act {
+            action,
+            count: None,
+        };
+        assert_eq!(one("g-"), act(Action::Earlier));
+        assert_eq!(one("<C-r>"), act(Action::Redo));
+        assert_eq!(one("V"), act(Action::Visual(VisualKind::Rows)));
+        assert_eq!(one("<D-v>"), act(Action::Paste));
+        assert_eq!(
+            one("3x"),
+            Command::Act {
+                action: Action::ClearCell,
+                count: Some(3)
+            }
+        );
     }
 
     #[test]
@@ -333,64 +462,9 @@ mod tests {
         assert!(!n.is_pending());
         n.feed(Key::Char('3'));
         assert!(n.is_pending());
+        n.feed(Key::Char('d'));
+        assert!(n.is_pending());
         n.feed(Key::Char('j'));
         assert!(!n.is_pending());
-    }
-
-    #[test]
-    fn colon_number_goes_to_that_row() {
-        assert_keys((500, 3), ":42<CR>", (41, 3));
-        assert_keys((500, 3), ":0<CR>", (0, 3));
-        assert_keys((5, 3), ":99999<CR>", (999, 3));
-    }
-
-    #[test]
-    fn command_line_is_edited_and_cancelled() {
-        let sheet = full();
-        let mut vim = Vim::default();
-        run(&sheet, &mut vim, ":set heax<BS>");
-        assert_eq!(vim.command_line(), Some("set hea"));
-        run(&sheet, &mut vim, "<Esc>");
-        assert_eq!(vim.command_line(), None);
-        run(&sheet, &mut vim, ":<BS>");
-        assert_eq!(
-            vim.command_line(),
-            None,
-            "backspace on an empty line closes it"
-        );
-        run(&sheet, &mut vim, ":12<C-c>j");
-        assert_eq!(
-            vim.cursor,
-            Cursor::new(1, 0),
-            "cancelled, then j works again"
-        );
-    }
-
-    #[test]
-    fn ex_commands_are_returned_to_the_editor() {
-        let sheet = full();
-        let mut vim = Vim::default();
-        let last = |effects: Vec<Effect>| effects.last().cloned();
-        assert_eq!(
-            last(run(&sheet, &mut vim, ":q<CR>")),
-            Some(Effect::Run(ExCommand::Quit))
-        );
-        assert_eq!(
-            last(run(&sheet, &mut vim, ":set noheader<CR>")),
-            Some(Effect::Run(ExCommand::SetHeader(HeaderRow::Absent)))
-        );
-        assert_eq!(
-            last(run(&sheet, &mut vim, ":se header<CR>")),
-            Some(Effect::Run(ExCommand::SetHeader(HeaderRow::Present)))
-        );
-        assert_eq!(
-            last(run(&sheet, &mut vim, ":frob<CR>")),
-            Some(Effect::Message("Not an editor command: frob".into()))
-        );
-    }
-
-    #[test]
-    fn keys_typed_on_the_command_line_are_not_motions() {
-        assert_keys((0, 0), ":jjj<Esc>", (0, 0));
     }
 }

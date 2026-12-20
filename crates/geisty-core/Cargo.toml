@@ -12,6 +12,7 @@ publish.workspace = true
 memchr.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
+rustc-hash.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

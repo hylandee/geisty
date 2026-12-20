@@ -46,6 +46,15 @@ impl Terminator {
             Self::Cr => b'\r',
         }
     }
+
+    /// The line ending's bytes, for writing rows.
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Lf => b"\n",
+            Self::CrLf => b"\r\n",
+            Self::Cr => b"\r",
+        }
+    }
 }
 
 /// A CSV's text encoding.
@@ -84,6 +93,20 @@ pub enum HeaderRow {
     Present,
     /// The first row is data.
     Absent,
+}
+
+impl Default for Dialect {
+    /// A comma-separated, UTF-8, LF file with a header: what new files get.
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            quote: b'"',
+            terminator: Terminator::Lf,
+            encoding: Encoding::Utf8,
+            bom: Bom::None,
+            header: HeaderRow::Present,
+        }
+    }
 }
 
 /// Overrides for detection, from the file name or the user.

@@ -9,6 +9,8 @@ use std::ops::Range;
 
 use geisty_core::{Align, CellSource, Col, ColumnLayout, Cursor, GridMetrics, Row, Viewport};
 
+use geisty_vim::Selection;
+
 use crate::glyphs::GlyphTable;
 use crate::theme::{Rgba, Theme};
 
@@ -50,7 +52,7 @@ impl Clip {
 }
 
 /// Everything that determines a frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FrameInput<'a, S: CellSource> {
     /// The data.
     pub sheet: &'a S,
@@ -72,6 +74,32 @@ pub struct FrameInput<'a, S: CellSource> {
     pub status_left: &'a str,
     /// Text for the right side of the status line (file, timings).
     pub status_right: &'a str,
+    /// The visual selection.
+    pub selection: Option<Selection>,
+    /// The cell editor, while a cell is being edited.
+    pub editor: Option<EditorView<'a>>,
+}
+
+/// The cell editor, for drawing.
+#[derive(Clone, Copy, Debug)]
+pub struct EditorView<'a> {
+    /// The cell being edited.
+    pub at: Cursor,
+    /// Its text.
+    pub text: &'a [char],
+    /// Caret position, in chars.
+    pub caret: usize,
+    /// Insert mode (a bar caret) rather than the editor's normal mode (a
+    /// block over the character).
+    pub insert: bool,
+}
+
+/// Where the editor box is on screen: its row and horizontal extent.
+#[derive(Clone, Copy)]
+struct EditorBox {
+    row: u32,
+    x0: f32,
+    x1: f32,
 }
 
 /// The instance lists for one frame.
@@ -163,12 +191,17 @@ impl Scene {
             self.push_quad([gx, hy, sw, split - hy], t.pinned_bg, bands.cells);
         }
 
+        if let Some(sel) = &input.selection {
+            self.build_selection(input, sel, &range, bands, (&cell_x, &cell_y));
+        }
+
         // Cursor cell fill.
         let (cur_r, cur_c) = (input.cursor.row.0, input.cursor.col.0);
         let cur_w = f(input.layout.width(input.cursor.col));
-        let cur_rect = [cell_x(cur_c), cell_y(cur_r), cur_w, rh];
+        let mut cur_rect = [cell_x(cur_c), cell_y(cur_r), cur_w, rh];
         let cur_clip = bands.for_row(cur_r);
         self.push_quad(cur_rect, t.cursor_fill, cur_clip);
+        let editor_box = input.editor.map(|ed| editor_box(input, ed, bands, &cell_x));
 
         // Grid lines: one per visible column / row boundary, ending at the
         // last row.
@@ -189,10 +222,20 @@ impl Scene {
         }
 
         for rows in [range.pinned.clone(), range.rows.clone()] {
-            self.build_cells(input, (rows, range.cols.clone()), bands, cell_x, cell_y);
+            self.build_cells(
+                input,
+                (rows, range.cols.clone()),
+                bands,
+                editor_box,
+                (&cell_x, &cell_y),
+            );
         }
         if !range.pinned.is_empty() {
             self.push_quad([gx, split - 1.0, sw, 1.0], t.pinned_rule, bands.cells);
+        }
+        if let (Some(ed), Some(b)) = (input.editor, editor_box) {
+            self.build_editor(input, ed, b, bands.for_row(b.row), cell_y(b.row));
+            cur_rect = [b.x0, cur_rect[1], b.x1 - b.x0, rh];
         }
 
         // Cursor border (2px), drawn over grid lines and spill masks.
@@ -204,13 +247,16 @@ impl Scene {
 
     /// Cell text. Left-aligned text wider than its cell spills right into
     /// empty neighbours, hiding the grid lines it crosses; numbers never spill.
+    ///
+    /// In the row being edited, cells under the editor box draw no text, and
+    /// text to its left stops at the box.
     fn build_cells<S: CellSource>(
         &mut self,
         input: &FrameInput<'_, S>,
         (rows, cols): (Range<u32>, Range<u32>),
         bands: Bands,
-        cell_x: impl Fn(u32) -> f32,
-        cell_y: impl Fn(u32) -> f32,
+        editor: Option<EditorBox>,
+        (cell_x, cell_y): (&impl Fn(u32) -> f32, &impl Fn(u32) -> f32),
     ) {
         if cols.is_empty() {
             return;
@@ -220,14 +266,19 @@ impl Scene {
         let width = |c: u32| f(input.layout.width(Col(c)));
         for r in rows {
             let (row, y) = (Row(r), cell_y(r));
-            let band = bands.for_row(r);
+            let mut band = bands.for_row(r);
+            let editing = editor.filter(|e| e.row == r);
+            if let Some(e) = editing {
+                band = band.intersect(Clip([band.0[0], y, e.x0, y + rh]));
+            }
             let mut c = spill_origin(input.sheet, row, cols.start);
             while c < cols.end {
                 let mut text = std::mem::take(&mut self.scratch);
                 text.clear();
                 let align = input.sheet.write_cell(row, Col(c), &mut text);
                 let mut next = c + 1;
-                if !text.is_empty() {
+                let hidden = editing.is_some_and(|e| cell_x(c) + width(c) > e.x0);
+                if !text.is_empty() && !hidden {
                     let (x, w) = (cell_x(c), width(c));
                     let mut right = x + w;
                     if align == Align::Left {
@@ -254,6 +305,81 @@ impl Scene {
                 c = next;
             }
         }
+    }
+
+    /// The visual selection: one rectangle per band of rows.
+    fn build_selection<S: CellSource>(
+        &mut self,
+        input: &FrameInput<'_, S>,
+        sel: &Selection,
+        range: &geisty_core::VisibleRange,
+        bands: Bands,
+        (cell_x, cell_y): (&impl Fn(u32) -> f32, &impl Fn(u32) -> f32),
+    ) {
+        let rh = f(input.metrics.row_height);
+        let width = |c: u32| f(input.layout.width(Col(c)));
+        for (rows, band) in [
+            (range.pinned.clone(), bands.pinned),
+            (range.rows.clone(), bands.scrolling),
+        ] {
+            let (r0, r1) = (rows.start.max(sel.rows.start), rows.end.min(sel.rows.end));
+            let (c0, c1) = (
+                range.cols.start.max(sel.cols.start),
+                range.cols.end.min(sel.cols.end),
+            );
+            if r0 < r1 && c0 < c1 {
+                let (x0, x1) = (cell_x(c0), cell_x(c1 - 1) + width(c1 - 1));
+                let (y0, y1) = (cell_y(r0), cell_y(r1 - 1) + rh);
+                self.push_quad([x0, y0, x1 - x0, y1 - y0], input.theme.selection_fill, band);
+            }
+        }
+    }
+
+    /// The editor: a box over the cell, widened to fit the text, with the
+    /// text scrolled to keep the caret in view.
+    fn build_editor<S: CellSource>(
+        &mut self,
+        input: &FrameInput<'_, S>,
+        ed: EditorView<'_>,
+        b: EditorBox,
+        band: Clip,
+        y: f32,
+    ) {
+        let m = input.metrics;
+        let t = input.theme;
+        let (pad, rh) = (f(m.cell_padding), f(m.row_height));
+        let g = input.glyphs;
+        self.push_quad([b.x0, y, b.x1 - b.x0, rh], t.edit_bg, band);
+
+        let mut text = std::mem::take(&mut self.scratch);
+        text.clear();
+        text.extend(ed.text.iter().map(|&ch| shown_char(ch)));
+        let advance = |ch: char| g.get_or_fallback(ch).advance;
+        let caret_x: f32 = text.chars().take(ed.caret).map(advance).sum();
+        let char_w = text
+            .chars()
+            .nth(ed.caret)
+            .map_or_else(|| advance('0'), advance);
+        let avail = b.x1 - b.x0 - 2.0 * pad - char_w;
+        let shift = (caret_x - avail).max(0.0);
+        let x = b.x0 + pad - shift;
+        let clip = band.intersect(Clip([b.x0 + pad / 2.0, y, b.x1 - pad / 2.0, y + rh]));
+        self.push_line(&text, [x, y, rh], input, t.text, clip);
+        self.scratch = text;
+
+        let inset = (rh / 6.0).round();
+        let caret = if ed.insert {
+            [
+                x + caret_x,
+                y + inset,
+                (rh / 12.0).round().max(1.0),
+                rh - 2.0 * inset,
+            ]
+        } else {
+            [x + caret_x, y + inset, char_w, rh - 2.0 * inset]
+        };
+        let color = if ed.insert { t.caret } else { t.caret_block };
+        self.push_quad(caret, color, clip);
     }
 
     fn build_headers<S: CellSource>(
@@ -426,6 +552,38 @@ impl Scene {
     }
 }
 
+/// Where the editor box goes: over the cell, widened right to fit the text,
+/// up to the edge of the screen.
+fn editor_box<S: CellSource>(
+    input: &FrameInput<'_, S>,
+    ed: EditorView<'_>,
+    bands: Bands,
+    cell_x: &dyn Fn(u32) -> f32,
+) -> EditorBox {
+    let (r, c) = (ed.at.row.0, ed.at.col.0);
+    let x = cell_x(c);
+    let w = f(input.layout.width(Col(c)));
+    let pad = f(input.metrics.cell_padding);
+    let text_w: f32 = ed
+        .text
+        .iter()
+        .map(|&ch| input.glyphs.get_or_fallback(shown_char(ch)).advance)
+        .sum();
+    let right = bands.for_row(r).0[2];
+    let x1 = (x + w).max(x + text_w + 3.0 * pad).min(right.max(x + w));
+    EditorBox { row: r, x0: x, x1 }
+}
+
+/// How a character in a cell is drawn on one line: line breaks as `↵`,
+/// other control characters as spaces.
+fn shown_char(ch: char) -> char {
+    match ch {
+        '\n' => '↵',
+        c if c.is_control() => ' ',
+        c => c,
+    }
+}
+
 /// How many columns left of the screen to search for text that spills into
 /// view. Text that starts further away than this is not drawn.
 const SPILL_LOOKBACK: u32 = 32;
@@ -505,6 +663,8 @@ mod tests {
                 surface,
                 status_left: "A1",
                 status_right: "ok",
+                selection: None,
+                editor: None,
             });
             scene
         }
@@ -534,6 +694,15 @@ mod tests {
     /// Builds a frame of `cells` with 100px columns starting at x=40,
     /// 8px glyphs, 4px padding, and the view scrolled right by `scroll_x`.
     fn build_cells(cells: &Cells, scroll_x: f64) -> Scene {
+        build_with(cells, scroll_x, None, None)
+    }
+
+    fn build_with(
+        cells: &Cells,
+        scroll_x: f64,
+        selection: Option<Selection>,
+        editor: Option<EditorView<'_>>,
+    ) -> Scene {
         let fx = Fixture::new([640.0, 200.0]);
         let layout = ColumnLayout::uniform(6, 100.0);
         let viewport = Viewport {
@@ -552,8 +721,69 @@ mod tests {
             surface: [640.0, 200.0],
             status_left: "",
             status_right: "",
+            selection,
+            editor,
         });
         scene
+    }
+
+    #[test]
+    fn selection_is_one_rectangle_over_its_cells() {
+        let selection = Selection {
+            rows: 0..2,
+            cols: 1..3,
+        };
+        let scene = build_with(&Cells(vec![]), 0.0, Some(selection), None);
+        let fills: Vec<_> = scene
+            .quads
+            .iter()
+            .filter(|q| q.color == Theme::DARK.selection_fill)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(fills, vec![[140.0, 20.0, 200.0, 40.0]]);
+    }
+
+    #[test]
+    fn the_editor_covers_its_neighbours_and_shows_a_caret() {
+        let cells = Cells(vec![
+            (0, 0, "old", Align::Left),
+            (0, 1, "neighbour", Align::Left),
+        ]);
+        let text: Vec<char> = LONG.chars().collect();
+        let editor = EditorView {
+            at: Cursor::new(0, 0),
+            text: &text,
+            caret: 2,
+            insert: true,
+        };
+        let scene = build_with(&cells, 0.0, None, Some(editor));
+        let row0 = scene
+            .glyphs
+            .iter()
+            .filter(|g| g.color == Theme::DARK.text && g.rect[1] < 40.0)
+            .count();
+        assert_eq!(
+            row0,
+            LONG.len(),
+            "only the editor's text, not old or neighbour"
+        );
+        let edit_bg: Vec<_> = scene
+            .quads
+            .iter()
+            .filter(|q| q.color == Theme::DARK.edit_bg)
+            .map(|q| q.rect)
+            .collect();
+        assert_eq!(
+            edit_bg,
+            vec![[40.0, 20.0, 192.0 + 12.0, 20.0]],
+            "widened to fit"
+        );
+        let caret = scene
+            .quads
+            .iter()
+            .find(|q| q.color == Theme::DARK.caret)
+            .expect("a caret");
+        assert_eq!(caret.rect[0], 44.0 + 2.0 * 8.0);
     }
 
     /// The x extent `[min, max)` of the cell-text glyphs in row 0 (y in 20..40).
@@ -761,6 +991,8 @@ mod tests {
             surface: [840.0, 440.0],
             status_left: "A1",
             status_right: "ok",
+            selection: None,
+            editor: None,
         };
         scene.build(&input);
         assert_eq!(

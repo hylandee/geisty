@@ -74,6 +74,19 @@ impl CsvSheet {
     }
 }
 
+impl CsvSheet {
+    /// Appends a cell's text exactly as stored (unquoted and decoded, line
+    /// breaks kept), for editing and yanking.
+    pub(crate) fn write_raw_text(&self, row: Row, col: Col, out: &mut String) {
+        let dialect = *self.table.dialect();
+        self.with_row(row, |bytes, spans| {
+            if let Some(&span) = spans.get(col.0 as usize) {
+                write_field(bytes, span, dialect.quote, dialect.encoding, out);
+            }
+        });
+    }
+}
+
 impl CellSource for CsvSheet {
     fn size(&self) -> GridSize {
         GridSize {

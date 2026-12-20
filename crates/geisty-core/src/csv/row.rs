@@ -108,17 +108,75 @@ pub(crate) fn decode(bytes: &[u8], encoding: Encoding, out: &mut String) {
     }
 }
 
+/// Windows-1252's characters for bytes 0x80..=0x9F (it matches Latin-1
+/// everywhere else).
+const HIGH: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+];
+
 /// Windows-1252 differs from Latin-1 only in 0x80..=0x9F.
 fn windows_1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
-        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
-        'ž', 'Ÿ',
-    ];
     match b {
         0x80..=0x9F => HIGH[usize::from(b - 0x80)],
         _ => char::from(b),
     }
+}
+
+/// Encodes `text` into `out`, returning how many characters couldn't be
+/// represented in `encoding` (written as `?`).
+pub(crate) fn encode(text: &str, encoding: Encoding, out: &mut Vec<u8>) -> usize {
+    match encoding {
+        Encoding::Utf8 => {
+            out.extend_from_slice(text.as_bytes());
+            0
+        }
+        Encoding::Windows1252 => {
+            let mut lost = 0;
+            for c in text.chars() {
+                let byte = match u32::from(c) {
+                    code @ (0..0x80 | 0xA0..=0xFF) => u8::try_from(code).ok(),
+                    _ => HIGH
+                        .iter()
+                        .position(|&h| h == c)
+                        .and_then(|i| u8::try_from(0x80 + i).ok()),
+                };
+                if byte.is_none() {
+                    lost += 1;
+                }
+                out.push(byte.unwrap_or(b'?'));
+            }
+            lost
+        }
+    }
+}
+
+/// Appends `text` as a CSV field, quoted only if it must be: when it holds
+/// the delimiter, the quote character or a line break.
+pub(crate) fn write_quoted(
+    text: &str,
+    delimiter: u8,
+    quote: u8,
+    encoding: Encoding,
+    out: &mut Vec<u8>,
+) -> usize {
+    let needs = text
+        .bytes()
+        .any(|b| b == delimiter || b == quote || b == b'\n' || b == b'\r');
+    if !needs {
+        return encode(text, encoding, out);
+    }
+    out.push(quote);
+    let mut lost = 0;
+    let q = char::from(quote);
+    for (i, part) in text.split(q).enumerate() {
+        if i > 0 {
+            out.extend_from_slice(&[quote, quote]);
+        }
+        lost += encode(part, encoding, out);
+    }
+    out.push(quote);
+    lost
 }
 
 /// Whether `bytes` read as a number: optional sign, digits with at most one
@@ -221,6 +279,32 @@ mod tests {
         s.clear();
         decode(b"caf\xE9 \x80", Encoding::Windows1252, &mut s);
         assert_eq!(s, "café €");
+    }
+
+    #[test]
+    fn encodes_and_quotes_fields() {
+        let mut out = Vec::new();
+        write_quoted("plain", b',', b'"', Encoding::Utf8, &mut out);
+        out.push(b'|');
+        write_quoted("a,b", b',', b'"', Encoding::Utf8, &mut out);
+        out.push(b'|');
+        write_quoted("say \"hi\"", b',', b'"', Encoding::Utf8, &mut out);
+        out.push(b'|');
+        write_quoted("two\nlines", b';', b'"', Encoding::Utf8, &mut out);
+        assert_eq!(out, b"plain|\"a,b\"|\"say \"\"hi\"\"\"|\"two\nlines\"");
+    }
+
+    #[test]
+    fn windows_1252_round_trips_and_counts_losses() {
+        let mut out = Vec::new();
+        assert_eq!(encode("café €", Encoding::Windows1252, &mut out), 0);
+        assert_eq!(out, b"caf\xE9 \x80");
+        let mut back = String::new();
+        decode(&out, Encoding::Windows1252, &mut back);
+        assert_eq!(back, "café €");
+        out.clear();
+        assert_eq!(encode("日本", Encoding::Windows1252, &mut out), 2);
+        assert_eq!(out, b"??");
     }
 
     #[test]

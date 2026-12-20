@@ -5,6 +5,7 @@
 
 pub mod coord;
 pub mod csv;
+pub mod doc;
 pub mod layout;
 pub mod sheet;
 pub mod synthetic;

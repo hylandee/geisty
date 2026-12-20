@@ -31,6 +31,14 @@ pub struct Theme {
     pub pinned_bg: Rgba,
     /// Line under the pinned rows.
     pub pinned_rule: Rgba,
+    /// Visual selection fill.
+    pub selection_fill: Rgba,
+    /// Background of the cell editor.
+    pub edit_bg: Rgba,
+    /// The editor's caret in insert mode.
+    pub caret: Rgba,
+    /// The editor's caret in its normal mode, over a character.
+    pub caret_block: Rgba,
 }
 
 const fn hex(rgb: u32) -> Rgba {
@@ -56,5 +64,9 @@ impl Theme {
         status_text: hex(0xb8_bf_c9),
         pinned_bg: hex(0x23_27_2e),
         pinned_rule: hex(0x4a_50_5a),
+        selection_fill: [0.30, 0.55, 0.95, 0.30],
+        edit_bg: hex(0x2b_30_38),
+        caret: hex(0xe6_ea_ef),
+        caret_block: [0.85, 0.88, 0.92, 0.45],
     };
 }

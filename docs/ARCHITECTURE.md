@@ -51,6 +51,17 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   common type plus a sparse map for the cells that don't fit.
 - **CSV values:** cells loaded from CSV keep their original raw text, so
   untouched cells are written back byte-for-byte.
+- **Editing (M2):** a `Document` holds the opened file unchanged, plus the
+  row order and column order (as runs of stable ids, so a 15M-row file with
+  a few inserts is a handful of runs), a map of edited cells, and the undo
+  tree. `:w` copies every untouched row's bytes, and within an edited row
+  every untouched field's bytes, so a one-cell edit changes exactly that
+  cell. Saves write a snapshot on a background thread to a temporary file,
+  then rename it over the original.
+- **Small files are copied, big ones mapped:** files up to 256 MiB are read
+  into memory, so other programs changing them can't affect geisty. Bigger
+  files are memory-mapped; if one is rewritten in place while open, geisty
+  refuses to write it back.
 - **How a CSV is held (M1):** the file is memory-mapped and indexed by the
   byte offset where each row starts (8 bytes per row), found in one parallel
   pass. A row is split into fields only when it is read, in practice the rows
@@ -58,7 +69,7 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   columns are empty, full or mixed: that gives the exact column count and lets
   `{`/`}` skip long runs. Typed columnar storage is built on top of this when
   editing (M2) and formulas (M3) need it, rather than copying every cell up
-  front.
+  front. (Decided after M1: keep the memory-mapped base.)
 - **Header row:** a per-sheet flag, detected on import and toggled with
   `:set header` / `:set noheader`. A header row is pinned at the top, skipped
   by sort, filter and aggregates, and its names can be used in formulas.
@@ -125,6 +136,13 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   - `:N` goes to row N.
 - **Whole rows and columns:** `dd`, `yy` and `cc` act on rows, and `dc` and
   `yc` act on columns.
+- **Operators and motions (M2):** with a vertical motion (`dj`, `dG`, `d}`)
+  an operator acts on whole rows. With a horizontal one (`dw`, `d$`, `x`) it
+  acts on cells in the row, and `d` *clears* them rather than shifting the
+  rest of the row left, which would misalign every column after them.
+- **Put:** rows go below (`p`) or above (`P`), columns right or left, and
+  cells overwrite from the cursor. In visual mode `p` replaces the selection;
+  a single cell fills all of it.
 - **Text objects:** `ir`/`ar` (row), `ic`/`ac` (column), `ip`/`ap` (block of
   connected data).
 - **Visual modes:** `v` selects cells, `V` selects whole rows, `Ctrl-v`
@@ -146,7 +164,8 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
     mode.
   - `y`/`p` use the system clipboard by default; `:set clipboard=` keeps them
     internal.
-  - Deletes go to the delete register only.
+  - Deletes go to the delete register only (`"1`), so `ddp` puts what was
+    last copied, not the deleted row; use `"1p` for that.
   - Copies are put on the clipboard as TSV.
   - `:yank md|csv|json` copies the selection as a markdown table, CSV or JSON.
 - **Saved undo history:** kept in a vim-style undodir,

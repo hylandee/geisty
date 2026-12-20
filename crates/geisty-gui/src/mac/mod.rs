@@ -3,6 +3,7 @@
 
 mod app;
 mod atlas;
+mod clipboard;
 mod renderer;
 mod view;
 

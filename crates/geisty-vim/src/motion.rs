@@ -55,6 +55,49 @@ pub enum Motion {
     ScreenBottom,
 }
 
+impl Motion {
+    /// Whether the motion moves between rows, so an operator with it acts on
+    /// whole rows (vim's linewise motions).
+    pub fn is_vertical(self) -> bool {
+        matches!(
+            self,
+            Self::Up
+                | Self::Down
+                | Self::FirstRow
+                | Self::LastRow
+                | Self::HalfPageDown
+                | Self::HalfPageUp
+                | Self::PageDown
+                | Self::PageUp
+                | Self::DataEdgeDown
+                | Self::DataEdgeUp
+                | Self::ScreenTop
+                | Self::ScreenMiddle
+                | Self::ScreenBottom
+        )
+    }
+
+    /// Whether the motion is a jump, remembered for Ctrl-o.
+    pub fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Self::FirstRow
+                | Self::LastRow
+                | Self::DataEdgeDown
+                | Self::DataEdgeUp
+                | Self::ScreenTop
+                | Self::ScreenMiddle
+                | Self::ScreenBottom
+        )
+    }
+
+    /// Whether an operator with this motion includes the cell it lands on
+    /// (`e`, `$`), as opposed to stopping before it (`w`, `l`, `0`).
+    pub fn is_inclusive(self) -> bool {
+        matches!(self, Self::RunEndForward | Self::LastCol)
+    }
+}
+
 /// What a motion needs to know about the sheet and the screen.
 #[derive(Clone, Copy)]
 pub struct MotionContext<'a> {

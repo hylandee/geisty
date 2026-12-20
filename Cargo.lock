@@ -232,6 +232,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "rayon",
+ "rustc-hash",
 ]
 
 [[package]]

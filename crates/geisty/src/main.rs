@@ -7,8 +7,8 @@ use geisty_gui::load::Source;
 
 const USAGE: &str = "usage: geisty [FILE.csv | -]
 
-Opens FILE.csv, or CSV from standard input with `-`.
-With no argument, shows generated demo data.";
+Opens FILE.csv (a new file if it doesn't exist yet), or CSV from standard
+input with `-`. With no argument, opens an empty sheet.";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
             return Err("only one file can be opened at a time (for now)".to_owned());
         }
     }
-    Ok(Args::Open(source.unwrap_or(Source::Demo)))
+    Ok(Args::Open(source.unwrap_or(Source::New)))
 }
 
 #[expect(
@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn parses_sources() {
-        assert_eq!(args(&[]), Ok(Args::Open(Source::Demo)));
+        assert_eq!(args(&[]), Ok(Args::Open(Source::New)));
         assert_eq!(args(&["-"]), Ok(Args::Open(Source::Stdin)));
         assert_eq!(
             args(&["data.csv"]),

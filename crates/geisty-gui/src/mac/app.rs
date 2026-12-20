@@ -10,8 +10,9 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSMenu, NSMenuItem, NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSApplicationTerminateReply, NSBackingStoreType, NSMenu, NSMenuItem, NSWindow,
+    NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, ns_string,
@@ -25,6 +26,7 @@ use crate::pane::Pane;
 #[derive(Default)]
 struct DelegateIvars {
     window: OnceCell<Retained<NSWindow>>,
+    view: OnceCell<Retained<GridView>>,
     source: RefCell<Option<Source>>,
 }
 
@@ -51,6 +53,22 @@ define_class!(
         fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
             true
         }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if self.may_close() {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+    }
+
+    unsafe impl NSWindowDelegate for AppDelegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _window: &NSWindow) -> bool {
+            self.may_close()
+        }
     }
 );
 
@@ -63,6 +81,12 @@ impl AppDelegate {
         let this = Self::alloc(mtm).set_ivars(ivars);
         // SAFETY: `init` is NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Whether the window may close: not with unsaved changes, which must
+    /// be written or discarded with `:q!` first.
+    fn may_close(&self) -> bool {
+        self.ivars().view.get().is_none_or(|view| view.may_close())
     }
 
     fn open_window(&self, mtm: MainThreadMarker) -> Result<(), String> {
@@ -85,26 +109,29 @@ impl AppDelegate {
         unsafe { window.setReleasedWhenClosed(false) };
         window.center();
 
-        let source = self.ivars().source.take().unwrap_or(Source::Demo);
+        let source = self.ivars().source.take().unwrap_or(Source::New);
         let view = GridView::new(mtm, frame);
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
         let name = source.name();
-        let state = State::new(window.backingScaleFactor(), |scale, char_px| {
-            if source == Source::Demo {
-                Pane::demo(scale, char_px)
-            } else {
-                Pane::loading(name, scale, char_px)
-            }
-        })?;
+        let state = State::new(
+            window.backingScaleFactor(),
+            |scale, char_px| match &source {
+                Source::New => Pane::untitled(scale, char_px),
+                Source::File(path) => Pane::loading(name, Some(path.clone()), scale, char_px),
+                Source::Stdin => Pane::loading(name, None, scale, char_px),
+            },
+        )?;
         view.attach(state);
-        if source != Source::Demo {
+        if source != Source::New {
             start_loading(source, &view, mtm)?;
         }
 
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.makeKeyAndOrderFront(None);
         NSApplication::sharedApplication(mtm).activate();
         let _ = self.ivars().window.set(window);
+        let _ = self.ivars().view.set(view);
         Ok(())
     }
 }

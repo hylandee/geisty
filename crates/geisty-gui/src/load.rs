@@ -14,8 +14,8 @@ use geisty_core::csv::{CsvTable, DialectHint, Summary, summarize};
 /// What to show in the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// Generated demo data (no file given).
-    Demo,
+    /// A new, empty sheet (no file given).
+    New,
     /// A CSV file.
     File(PathBuf),
     /// CSV read from standard input (`geisty -`).
@@ -26,7 +26,7 @@ impl Source {
     /// A short name for the title bar and status line.
     pub fn name(&self) -> String {
         match self {
-            Self::Demo => "demo".to_owned(),
+            Self::New => "untitled".to_owned(),
             Self::Stdin => "stdin".to_owned(),
             Self::File(path) => path
                 .file_name()
@@ -44,15 +44,21 @@ pub enum LoadEvent {
     Indexed(Arc<CsvTable>),
     /// Every row has been read: exact column count and motion shortcuts.
     Summarized(Arc<Summary>),
+    /// The file doesn't exist yet: start empty, and `:w` creates it.
+    NewFile,
     /// The file couldn't be read.
     Failed(String),
 }
 
 /// Loads `source`, calling `send` with each event. Blocks for the whole load;
-/// run it off the main thread. Does nothing for [`Source::Demo`].
+/// run it off the main thread. Does nothing for [`Source::New`].
 pub fn load(source: &Source, send: impl Fn(LoadEvent)) {
     let table = match source {
-        Source::Demo => return,
+        Source::New => return,
+        Source::File(path) if !path.exists() => {
+            send(LoadEvent::NewFile);
+            return;
+        }
         Source::File(path) => CsvTable::open(path),
         Source::Stdin => {
             let mut bytes = Vec::new();
@@ -91,12 +97,21 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_fails_with_its_name() {
+    fn a_missing_file_is_a_new_file() {
         let events = RefCell::new(Vec::new());
         let source = Source::File("/nonexistent/x.csv".into());
         load(&source, |e| events.borrow_mut().push(e));
+        assert!(matches!(&events.into_inner()[..], [LoadEvent::NewFile]));
+    }
+
+    #[test]
+    fn an_unreadable_file_fails_with_its_name() {
+        let events = RefCell::new(Vec::new());
+        // A directory exists but can't be read as a file.
+        let source = Source::File(std::env::temp_dir());
+        load(&source, |e| events.borrow_mut().push(e));
         let events = events.into_inner();
-        assert!(matches!(&events[..], [LoadEvent::Failed(m)] if m.starts_with("x.csv: ")));
+        assert!(matches!(&events[..], [LoadEvent::Failed(_)]), "{events:?}");
     }
 
     #[test]

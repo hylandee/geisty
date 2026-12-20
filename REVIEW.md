@@ -46,17 +46,6 @@ move into `docs/ARCHITECTURE.md` or get deleted.
 
 ## M1
 
-- [ ] **CSVs are not copied into columnar storage.** The file is
-  memory-mapped, rows are found by their start offsets, and fields are split
-  only for the rows on screen (recorded in `docs/ARCHITECTURE.md`). The
-  architecture said "columnar storage" from the start; copying 15M rows into
-  columns would cost seconds and gigabytes before the first frame, so I
-  propose building columns only when editing and formulas need them.
-- [ ] **Memory-mapped files can change underneath us.** If another program
-  truncates the file while geisty has it open, reading the lost part crashes
-  geisty. Every editor that memory-maps files has this risk. M2 checks for
-  outside changes before `:w`; copying files under some size into memory
-  instead would remove the risk for small files.
 - [ ] **Memory use on big files looks high.** With the 1 GB file open,
   Activity Monitor shows about 1.3 GB, but most of that is the file's own
   pages, which macOS can drop at any time. geisty's own memory is the row index
@@ -92,6 +81,43 @@ move into `docs/ARCHITECTURE.md` or get deleted.
 - [ ] **`geisty` with no file shows the demo data.** `--wait` and reusing a
   running instance are M6.
 
+## M2
+
+- [ ] **`d` with a sideways motion clears cells instead of shifting the row
+  left** (`x`, `dw`, `d$`, visual `d`). Shifting would misalign every
+  column after the cells. Deleting whole rows and columns does shift.
+- [ ] **`ddp` doesn't swap rows**, because, as decided, `p` puts the
+  clipboard and deletes don't touch it. `"1p` puts the deleted row;
+  `:set clipboard=` gives plain vim behaviour.
+- [ ] **`v` and Ctrl-v both select a rectangle.** A cell-wise "reading
+  order" selection across rows makes little sense in a grid.
+- [ ] **Enter and Tab after an edit may step one past the last row or
+  column**, so you can keep typing a new row or column. Other motions stay
+  inside the data.
+- [ ] **One command copies, clears or fills at most 1,000,000 cells**
+  (`yG` on a big file says so). Deleting whole rows or columns has no limit
+  but past that size doesn't keep them in a register. Lifting this needs
+  registers that point into the file instead of copying it.
+- [ ] **`.` repeats normal-mode changes only.** Changes made in visual mode
+  aren't repeated.
+- [ ] **Not done yet:** `/` search, `A`/`I` on the grid, `:yank md|csv|json`,
+  a formula bar, a line break inside a cell while editing, and undo inside
+  the cell editor (undo after leaving it works). The undo history isn't saved
+  to disk yet (M4).
+- [ ] **Pasting text from other apps:** text with tabs splits into cells.
+  Anything else becomes one cell per line, so commas in prose don't split.
+- [ ] **`geisty` with no file opens an empty sheet** (as `vim` does), and a
+  file that doesn't exist opens empty and is created by `:w`. The demo is
+  gone from the app; the generated sheet is still used by the benchmarks.
+- [ ] **Closing the window or Cmd-Q with unsaved changes is refused** with
+  a status-line message, rather than a dialog.
+- [ ] **Column widths are measured again only when columns are added or
+  removed**, not when a cell gets longer.
+- [ ] **I couldn't drive the window with keys**: the screen-control
+  permission prompt wasn't answered, so editing in the real window hasn't
+  been tried. It is covered by headless keystroke tests, and the window
+  renders.
+
 ## Measured (M0, M2 MacBook, release build)
 
 - Building a full 4K frame's instance lists, 5M rows deep: **45 µs**,
@@ -112,3 +138,17 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   **363 ms** with the file cached, **1.2 s** cold. The sheet can be
   scrolled before the second half of that.
 - Building a 4K frame with a pinned header row: about 50 µs (bench).
+
+## Measured (M2, M2 MacBook, release build)
+
+- Saving the 1 GB, 15.5M-row file after a one-cell edit
+  (`cargo run --release -p geisty-core --example save -- in.csv out.csv`):
+  **1.2 s**, the same as `cp` plus `sync` of that file (1.0–1.3 s), so saves
+  run at disk speed. They run on a background thread, so typing never waits.
+  Before copying untouched rows in stretches it took 2.4 s.
+- Every row except the edited one came out byte-identical.
+- Building a 4K frame: 87 µs, the same as M1's code on the same day (the
+  machine measured 51 µs for both on an earlier day).
+- In the window (tested by keystrokes): after `u` the cursor goes to column A
+  of the restored row, not the column it was on. Close to vim; revisit if it
+  feels wrong.

@@ -4,19 +4,23 @@
 
 use std::cell::{OnceCell, RefCell};
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Instant;
+
+use dispatch2::{DispatchQueue, MainThreadBound};
 
 use geisty_vim::Key;
 use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSResponder, NSView};
 use objc2_foundation::{NSObject, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 use super::atlas::Atlas;
+use super::clipboard::Pasteboard;
 use super::renderer::Renderer;
 use crate::load::LoadEvent;
-use crate::pane::{Pane, PaneEffect};
+use crate::pane::{Pane, PaneEffect, SaveDone};
 use crate::scene::{FrameInput, Scene};
 use crate::theme::Theme;
 
@@ -99,7 +103,7 @@ impl State {
     fn key(&mut self, key: Key) -> PaneEffect {
         self.key_at = Some(Instant::now());
         self.dirty = true;
-        self.pane.key(key)
+        self.pane.key(key, &mut Pasteboard)
     }
 
     fn scroll(&mut self, dx: f64, dy: f64) {
@@ -121,7 +125,7 @@ impl State {
         let t0 = Instant::now();
         for _ in 0..GLYPH_PASSES {
             self.scene.build(&FrameInput {
-                sheet: self.pane.sheet(),
+                sheet: &self.pane.shown(),
                 layout: &self.pane.layout,
                 metrics: &self.pane.metrics,
                 viewport: &self.pane.viewport,
@@ -131,6 +135,8 @@ impl State {
                 surface,
                 status_left: &self.status_left,
                 status_right: &self.status_right,
+                selection: self.pane.selection(),
+                editor: self.pane.editor_view(),
             });
             if self.scene.missing.is_empty() {
                 break;
@@ -199,7 +205,14 @@ fn translate(event: &NSEvent) -> Option<Key> {
     }
     let flags = event.modifierFlags();
     if flags.contains(NSEventModifierFlags::Command) {
-        return None;
+        // Cmd-C/X/V reach the view because the menu doesn't claim them.
+        let c = event
+            .charactersIgnoringModifiers()?
+            .to_string()
+            .chars()
+            .next()?
+            .to_ascii_lowercase();
+        return matches!(c, 'c' | 'x' | 'v').then_some(Key::Cmd(c));
     }
     if flags.contains(NSEventModifierFlags::Control) {
         let c = event
@@ -245,14 +258,7 @@ define_class!(
             };
             let mut effect = PaneEffect::Redraw;
             self.with_state(|s| effect = s.key(key));
-            match effect {
-                PaneEffect::Redraw => self.request_frame(),
-                PaneEffect::Close => {
-                    if let Some(window) = self.window() {
-                        window.close();
-                    }
-                }
-            }
+            self.apply(effect);
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -320,6 +326,59 @@ impl GridView {
     pub(crate) fn on_load(&self, event: LoadEvent) {
         self.with_state(|s| s.on_load(event));
         self.request_frame();
+    }
+
+    /// Whether the window may close; if not, says why in the status line.
+    pub(crate) fn may_close(&self) -> bool {
+        let mut ok = true;
+        self.with_state(|s| ok = s.pane.may_close());
+        self.request_frame();
+        ok
+    }
+
+    fn on_saved(&self, done: SaveDone) {
+        let mut effect = PaneEffect::Redraw;
+        self.with_state(|s| {
+            effect = s.pane.on_saved(done);
+            s.dirty = true;
+        });
+        self.apply(effect);
+    }
+
+    fn apply(&self, effect: PaneEffect) {
+        match effect {
+            PaneEffect::Redraw => self.request_frame(),
+            PaneEffect::Close => {
+                if let Some(window) = self.window() {
+                    window.close();
+                }
+            }
+            PaneEffect::Save(job) => {
+                self.request_frame();
+                self.save_in_background(job);
+            }
+        }
+    }
+
+    /// Writes the file on its own thread, so a big save never stalls
+    /// typing, and reports back on the main thread.
+    fn save_in_background(&self, job: Box<crate::pane::SaveJob>) {
+        let mtm = self.mtm();
+        let view = Arc::new(MainThreadBound::new(self.retain(), mtm));
+        let spawned = std::thread::Builder::new()
+            .name("geisty-save".to_owned())
+            .spawn(move || {
+                let done = job.run();
+                DispatchQueue::main().exec_async(move || {
+                    let mtm =
+                        MainThreadMarker::new().expect("the main queue runs on the main thread");
+                    view.get(mtm).on_saved(done);
+                });
+            });
+        if let Err(e) = spawned {
+            self.with_state(|s| s.pane.save_failed(&e));
+            self.request_frame();
+        }
     }
 
     /// Unpauses the display link; it pauses itself again once idle.

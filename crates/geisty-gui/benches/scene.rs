@@ -40,6 +40,8 @@ fn scene_4k(c: &mut Criterion) {
                 surface: [3840.0, 2160.0],
                 status_left: "A1",
                 status_right: "build 0.00 ms  encode 0.00 ms",
+                selection: None,
+                editor: None,
             });
             black_box(scene.glyphs.len())
         });

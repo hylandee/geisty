@@ -22,13 +22,26 @@ use std::ops::Deref;
 use std::path::Path;
 
 pub use dialect::{Bom, Dialect, DialectHint, Encoding, HeaderRow, Terminator};
+pub(crate) use row::{FieldSpan, looks_numeric};
+
+/// Appends `text` as one field in `dialect`, quoted if needed. Returns how
+/// many characters the encoding couldn't represent.
+pub(crate) fn write_quoted_field(text: &str, dialect: Dialect, out: &mut Vec<u8>) -> usize {
+    row::write_quoted(
+        text,
+        dialect.delimiter,
+        dialect.quote,
+        dialect.encoding,
+        out,
+    )
+}
 pub use sheet::CsvSheet;
 pub use summary::{Summary, summarize};
 
 use crate::coord::Row;
 use dialect::to_usize;
 use index::Syntax;
-use row::{FieldSpan, split_fields, trim_terminator};
+use row::{split_fields, trim_terminator};
 
 /// How many rows from the top are split to guess the column count before the
 /// summary pass finishes.
@@ -71,6 +84,11 @@ impl From<std::io::Error> for CsvError {
 }
 
 /// A CSV's bytes: memory-mapped from a file, or owned (read from a pipe).
+/// Files up to this size are read into memory when opened, so later
+/// changes to the file by other programs can't affect geisty; bigger files
+/// are memory-mapped.
+pub const COPY_LIMIT: u64 = 256 << 20;
+
 enum CsvBytes {
     Mapped(memmap2::Mmap),
     Owned(Vec<u8>),
@@ -107,9 +125,10 @@ impl fmt::Debug for CsvTable {
 }
 
 impl CsvTable {
-    /// Memory-maps and indexes the file at `path`. The extension can hint the
-    /// delimiter (`.tsv`). Blocks for one parallel pass over the file; call it
-    /// off the main thread.
+    /// Reads and indexes the file at `path`. Files up to [`COPY_LIMIT`] are
+    /// read into memory; bigger ones are memory-mapped. The extension can
+    /// hint the delimiter (`.tsv`). Blocks for one parallel pass over the
+    /// file; call it off the main thread.
     pub fn open(path: &Path) -> Result<Self, CsvError> {
         let hint = path
             .extension()
@@ -117,16 +136,24 @@ impl CsvTable {
             .map(DialectHint::from_extension)
             .unwrap_or_default();
         let file = File::open(path)?;
-        let bytes = if file.metadata()?.len() == 0 {
-            CsvBytes::Owned(Vec::new())
+        let bytes = if file.metadata()?.len() <= COPY_LIMIT {
+            drop(file);
+            CsvBytes::Owned(std::fs::read(path)?)
         } else {
-            // SAFETY: the map is read-only. If another process truncates the
-            // file while it is mapped, reads past the new end fault; every
-            // memory-mapping editor accepts this, and geisty detects outside
-            // changes before writing (M2).
+            // SAFETY: the map is read-only. If another process changes the
+            // file in place while it is mapped, reads see the new bytes, and
+            // reads past a truncated end fault. Files this big are mapped
+            // anyway because copying them would cost seconds and gigabytes;
+            // `is_mapped` lets the editor refuse to write after such changes.
             CsvBytes::Mapped(unsafe { memmap2::Mmap::map(&file)? })
         };
         Self::load(bytes, hint)
+    }
+
+    /// Whether the data is memory-mapped from the file (rather than copied),
+    /// so outside changes to the file show through.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.bytes, CsvBytes::Mapped(_))
     }
 
     /// Indexes CSV data already in memory, such as from a pipe.
@@ -178,6 +205,16 @@ impl CsvTable {
         self.bytes.len()
     }
 
+    /// The bytes of rows `rows` exactly as in the file, line endings included.
+    pub(crate) fn rows_bytes(&self, rows: std::ops::Range<u32>) -> &[u8] {
+        let at = |r: u32| {
+            self.rows
+                .get(r as usize)
+                .map_or(self.bytes.len(), |&o| to_usize(o))
+        };
+        &self.bytes[at(rows.start)..at(rows.end)]
+    }
+
     /// The bytes of `row` without its line ending. Empty for rows past the end.
     pub(crate) fn row_bytes(&self, row: Row) -> &[u8] {
         let i = row.0 as usize;
@@ -192,6 +229,26 @@ impl CsvTable {
             &self.bytes[to_usize(start)..end],
             self.dialect.terminator.newline(),
         )
+    }
+
+    /// The line ending after `row` as it is in the file: `\n`, `\r\n`, `\r`,
+    /// or nothing for a last row without one.
+    pub(crate) fn row_terminator(&self, row: Row) -> &[u8] {
+        let i = row.0 as usize;
+        let Some(&start) = self.rows.get(i) else {
+            return &[];
+        };
+        let end = self
+            .rows
+            .get(i + 1)
+            .map_or(self.bytes.len(), |&e| to_usize(e));
+        let content = self.row_bytes(row).len();
+        &self.bytes[to_usize(start) + content..end]
+    }
+
+    /// Whether the file's last row ends with a line ending (true when empty).
+    pub(crate) fn ends_with_terminator(&self) -> bool {
+        self.row_count() == 0 || !self.row_terminator(Row(self.row_count() - 1)).is_empty()
     }
 
     /// Splits `row` into `spans` and returns its bytes.
@@ -229,6 +286,16 @@ mod tests {
         assert_eq!(t.row_bytes(Row(0)), b"a,b");
         assert_eq!(t.row_bytes(Row(1)), b"c,d");
         assert_eq!(t.row_bytes(Row(2)), b"", "past the end");
+    }
+
+    #[test]
+    fn terminators_are_kept_per_row() {
+        let t = table("a\r\nb\nc");
+        assert_eq!(t.row_terminator(Row(0)), b"\r\n");
+        assert_eq!(t.row_terminator(Row(1)), b"\n");
+        assert_eq!(t.row_terminator(Row(2)), b"");
+        assert!(!t.ends_with_terminator());
+        assert!(table("a\n").ends_with_terminator());
     }
 
     #[test]
