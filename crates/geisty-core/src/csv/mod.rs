@@ -251,6 +251,26 @@ impl CsvTable {
         self.row_count() == 0 || !self.row_terminator(Row(self.row_count() - 1)).is_empty()
     }
 
+    /// Appends the text of field `col` of `row` (unquoted and decoded), using
+    /// `spans` as scratch space. Appends nothing for a missing field.
+    pub(crate) fn field_text(
+        &self,
+        row: Row,
+        col: u32,
+        spans: &mut Vec<FieldSpan>,
+        out: &mut String,
+    ) {
+        let bytes = self.split_row(row, spans);
+        if let Some(&span) = spans.get(col as usize) {
+            row::write_field(bytes, span, self.dialect.quote, self.dialect.encoding, out);
+        }
+    }
+
+    /// Appends the text of one field of a row split by [`CsvTable::split_row`].
+    pub(crate) fn write_span(&self, bytes: &[u8], span: FieldSpan, out: &mut String) {
+        row::write_field(bytes, span, self.dialect.quote, self.dialect.encoding, out);
+    }
+
     /// Splits `row` into `spans` and returns its bytes.
     pub(crate) fn split_row(&self, row: Row, spans: &mut Vec<FieldSpan>) -> &[u8] {
         let bytes = self.row_bytes(row);

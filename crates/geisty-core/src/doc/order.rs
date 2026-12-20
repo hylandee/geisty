@@ -69,6 +69,42 @@ impl Order {
         Some(run.first + u64::from(i - start))
     }
 
+    /// The position of id `id`, if it is in the order. O(runs).
+    pub(crate) fn position(&self, id: Id) -> Option<u32> {
+        let mut start = 0;
+        for run in &self.runs {
+            if id >= run.first && id < run.first + u64::from(run.len) {
+                let offset = u32::try_from(id - run.first).expect("within a run's u32 length");
+                return Some(start + offset);
+            }
+            start += run.len;
+        }
+        None
+    }
+
+    /// The ids at positions `range` (clamped), as runs in order.
+    pub(crate) fn segments(&self, range: Range<u32>) -> impl Iterator<Item = Run> + '_ {
+        let end = range.end.min(self.len());
+        let first_run = self.ends.partition_point(|&e| e <= range.start);
+        let mut pos = range.start;
+        self.runs[first_run.min(self.runs.len())..]
+            .iter()
+            .zip(&self.ends[first_run.min(self.ends.len())..])
+            .map_while(move |(run, &run_end)| {
+                if pos >= end {
+                    return None;
+                }
+                let run_start = run_end - run.len;
+                let skip = pos - run_start;
+                let len = run_end.min(end) - pos;
+                pos += len;
+                Some(Run {
+                    first: run.first + u64::from(skip),
+                    len,
+                })
+            })
+    }
+
     /// Inserts `runs` so the first id lands at position `at` (clamped to the end).
     pub(crate) fn insert(&mut self, at: u32, runs: &[Run]) {
         let at = at.min(self.len());
@@ -149,6 +185,28 @@ mod tests {
     }
 
     const NEW: Id = FIRST_ADDED;
+
+    #[test]
+    fn positions_and_segments_agree_with_get() {
+        let mut o = Order::identity(10);
+        o.remove(2..4);
+        o.insert(5, &[Run { first: NEW, len: 3 }]);
+        let all = ids(&o);
+        for (pos, id) in (0..).zip(&all) {
+            assert_eq!(o.position(*id), Some(pos));
+        }
+        assert_eq!(o.position(2), None, "deleted");
+        for start in 0..=o.len() {
+            for end in start..=o.len() + 2 {
+                let got: Vec<Id> = o
+                    .segments(start..end)
+                    .flat_map(|r| (0..u64::from(r.len)).map(move |k| r.first + k))
+                    .collect();
+                let end = end.min(o.len()) as usize;
+                assert_eq!(got, all[start as usize..end], "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn identity_order() {

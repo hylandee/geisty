@@ -539,3 +539,147 @@ fn huge_yanks_are_refused_but_row_deletes_still_work() {
     t.keys("u");
     assert_eq!(t.doc.size().rows, 1_000_001);
 }
+
+// ----- Formulas -----
+
+impl T {
+    /// The sheet as shown, after recalculating.
+    fn shown(&mut self) -> String {
+        self.doc.recalc_now();
+        let size = self.doc.size();
+        self.doc
+            .value_block(0..size.rows, 0..size.cols)
+            .iter()
+            .map(|r| r.join(","))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn with_header(mut self) -> Self {
+        self.doc.set_header(true);
+        self
+    }
+}
+
+#[test]
+fn typing_an_equals_sign_makes_a_formula() {
+    let mut t = t("price,qty/2,3/4,5").with_header().at(1, 0);
+    t.keys("o=sum(price)<Esc><Esc>");
+    assert_eq!(t.shown(), "price,qty/2,3/6,/4,5");
+    assert_eq!(
+        t.sheet(),
+        "price,qty/2,3/=sum(price),/4,5",
+        "it edits as typed"
+    );
+    t.keys("a * 10<Esc><Esc>");
+    assert_eq!(t.shown(), "price,qty/2,3/60,/4,5");
+}
+
+#[test]
+fn a_formula_that_doesnt_parse_says_why() {
+    let mut t = t("a/1").at(1, 0);
+    let effect = t.keys("s=1 +<CR>");
+    assert_eq!(
+        effect,
+        Effect::Message("Formula: unexpected end of formula (at character 4)".into())
+    );
+    assert_eq!(t.shown(), "a/#SYNTAX");
+}
+
+#[test]
+fn col_makes_a_column_formula() {
+    let mut t = t("price,qty/2,3/4,5").with_header();
+    t.keys(":col total = price * qty<CR>");
+    assert_eq!(t.shown(), "price,qty,total/2,3,6/4,5,20");
+    assert_eq!(t.cursor(), (0, 2), "on the new column");
+    assert_eq!(
+        t.keys(":col total<CR>"),
+        Effect::Message(":col total = price * qty".into())
+    );
+    t.keys("js9<Esc><Esc>");
+    assert_eq!(
+        t.shown(),
+        "price,qty,total/2,3,6/4,5,20",
+        "computed cells stay"
+    );
+    t.keys("u");
+    assert_eq!(t.shown(), "price,qty/2,3/4,5");
+}
+
+#[test]
+fn editing_a_computed_cell_says_where_its_value_comes_from() {
+    let mut t = t("price/2").with_header();
+    t.keys(":col {double} = price * 2<CR>");
+    assert_eq!(
+        t.keys("ji"),
+        Effect::Message(
+            "double is computed by :col double = price * 2 (:col! double removes it)".into()
+        )
+    );
+    t.keys("x");
+    assert_eq!(t.shown(), "price,double/2,4", "x leaves it alone");
+    t.keys(":col! double<CR>");
+    assert_eq!(t.shown(), "price,double/2,");
+    assert_eq!(
+        t.keys(":col nope = 1 +<CR>"),
+        Effect::Message("E: unexpected end of formula (at character 4)".into())
+    );
+}
+
+#[test]
+fn yanking_formulas_puts_formulas_and_copies_values_out() {
+    let mut t = t("a,b/1,=a*2").with_header();
+    // The test sheet comes from a file, so "=a*2" there is text: type it.
+    t.keys("jls=a * 2<Esc><Esc>");
+    t.shown();
+    t.keys("yy");
+    assert_eq!(t.clip.0.as_deref(), Some("1\t2"), "other apps get values");
+    t.keys("p");
+    assert_eq!(t.sheet(), "a,b/1,=a * 2/1,=a * 2");
+    assert_eq!(t.shown(), "a,b/1,2/1,2");
+}
+
+#[test]
+fn text_from_the_file_that_looks_like_a_formula_stays_text() {
+    let mut t = t("=1+1").at(0, 0);
+    assert_eq!(t.sheet(), "'=1+1");
+    t.keys("yyp");
+    assert_eq!(t.shown(), "=1+1/=1+1");
+}
+
+#[test]
+fn putting_a_yanked_formula_moves_its_relative_references() {
+    let mut t = t("x,y/1,/2,/3,").with_header().at(1, 1);
+    t.keys("s=A2 * 10 + $A$2<Esc><Esc>");
+    t.keys("yljp");
+    assert_eq!(t.sheet(), "x,y/1,=A2 * 10 + $A$2/2,=A3 * 10 + $A$2/3,");
+    assert_eq!(t.shown(), "x,y/1,11/2,21/3,");
+    t.keys("kyyjp");
+    assert_eq!(
+        t.sheet(),
+        "x,y/1,=A2 * 10 + $A$2/2,=A3 * 10 + $A$2/1,=A4 * 10 + $A$2/3,",
+        "a yanked row moves by the rows between"
+    );
+    t.keys("gg0jlylkp");
+    assert_eq!(t.sheet().split('/').next(), Some("x,=A1 * 10 + $A$2"));
+    t.keys("js=A1<Esc><Esc>ylkp");
+    assert_eq!(t.sheet().split('/').next(), Some("x,=#REF"), "off the top");
+    assert_eq!(t.shown().split('/').next(), Some("x,#REF"));
+}
+
+#[test]
+fn a_count_fills_down_like_a_spreadsheet() {
+    let mut t = t("a,b/1,=A1 * 2/2,/3,").at(1, 1);
+    t.keys("s=A2 * 2<Esc><Esc>");
+    t.keys("yy2p");
+    assert_eq!(t.sheet(), "a,b/1,=A2 * 2/1,=A3 * 2/1,=A4 * 2/2,/3,");
+}
+
+#[test]
+fn deleting_and_putting_keeps_references_as_they_were() {
+    let mut t = t("a,b/1,/2,").at(1, 1);
+    t.keys("s=A2 + 1<Esc><Esc>");
+    t.keys("dd\"1p");
+    assert_eq!(t.sheet(), "a,b/2,/1,=A2 + 1");
+    assert_eq!(t.shown(), "a,b/2,/1,3");
+}

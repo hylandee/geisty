@@ -7,7 +7,12 @@
 //! row's bytes exactly, and re-serialises only rows that were edited.
 //!
 //! Each change is a list of invertible operations recorded in an undo tree.
+//!
+//! Formulas live here too: a cell typed as `=...` holds a formula, and a
+//! column can have a column formula. Their values are computed by
+//! [`RecalcJob`]s off the main thread.
 
+mod calc;
 pub mod order;
 mod undo;
 mod write;
@@ -19,10 +24,17 @@ use rustc_hash::FxHashMap;
 
 use crate::coord::{Col, Cursor, GridSize, Row};
 use crate::csv::{CsvSheet, CsvTable, Dialect, Summary, looks_numeric};
+use crate::formula::bind::{Formula, Layout};
+use crate::formula::value::{Value, ValueRef};
 use crate::sheet::{Align, CellSource, Direction};
+use calc::{BaseColumn, CellEdit, Dirty, Inputs, Results};
+pub use calc::{RecalcDone, RecalcJob};
 use order::{FIRST_ADDED, Id, Order, Run};
 use undo::{Step, UndoTree};
 pub use write::{Snapshot, WriteReport};
+
+/// What a cell shows while its formula hasn't been computed yet.
+pub const PENDING: &str = "…";
 
 /// A rectangle of cell texts, row by row: what yank and delete put in a
 /// register, and what put inserts.
@@ -31,12 +43,18 @@ pub type Block = Vec<Vec<String>>;
 /// One invertible edit.
 #[derive(Clone, Debug)]
 enum Op {
-    /// A cell's edited text changed (`None` = not edited, read from the file).
+    /// A cell's edit changed (`None` = not edited, read from the file).
     Cell {
         row: Id,
         col: Id,
-        before: Option<Box<str>>,
-        after: Option<Box<str>>,
+        before: Option<CellEdit>,
+        after: Option<CellEdit>,
+    },
+    /// A column's formula changed (`None` = no formula).
+    ColFormula {
+        col: Id,
+        before: Option<Arc<Formula>>,
+        after: Option<Arc<Formula>>,
     },
     /// Rows inserted (or, inverted, removed) at a position.
     Rows {
@@ -65,7 +83,18 @@ pub struct Document {
     base: Option<CsvSheet>,
     rows: Order,
     cols: Order,
-    cells: FxHashMap<(Id, Id), Box<str>>,
+    cells: FxHashMap<(Id, Id), CellEdit>,
+    /// Column formulas, by column id.
+    col_formulas: FxHashMap<Id, Arc<Formula>>,
+    /// Whether the first row is a header (names for formulas, skipped by
+    /// column formulas).
+    header: bool,
+    /// The last computed formula values.
+    results: Results,
+    /// The file's columns parsed for formulas, by file column.
+    base_cols: FxHashMap<u32, Arc<BaseColumn>>,
+    /// What changed since the last recalculation started.
+    dirty: Dirty,
     /// Number of edited cells per row id, to know which rows to re-serialise.
     edited_rows: FxHashMap<Id, u32>,
     /// Number of edited cells per column id, to know where summaries still hold.
@@ -96,6 +125,11 @@ impl Document {
             rows: Order::default(),
             cols: Order::default(),
             cells: FxHashMap::default(),
+            col_formulas: FxHashMap::default(),
+            header: false,
+            results: Results::default(),
+            base_cols: FxHashMap::default(),
+            dirty: Dirty::default(),
             edited_rows: FxHashMap::default(),
             edited_cols: FxHashMap::default(),
             next_id: FIRST_ADDED,
@@ -167,26 +201,95 @@ impl Document {
         Some((self.rows.get(row.0)?, self.cols.get(col.0)?))
     }
 
-    /// The cell's text, appended to `out`.
+    /// The cell's text as it would be typed, appended to `out`: a formula
+    /// as `=...`, and text that starts with `=` or `'` behind a `'` so it
+    /// stays text when typed back. A cell of a column formula gives its
+    /// value. This is what editing starts from and what yanking copies.
     pub fn cell_text(&self, row: Row, col: Col, out: &mut String) {
         let Some((r, c)) = self.locate(row, col) else {
             return;
         };
-        if let Some(text) = self.cells.get(&(r, c)) {
-            out.push_str(text);
-        } else if let (Some(base), true) = (&self.base, r < FIRST_ADDED && c < FIRST_ADDED) {
+        if self.in_formula_column(r, c) {
+            self.write_value(r, c, out);
+            return;
+        }
+        let start = out.len();
+        match self.cells.get(&(r, c)) {
+            Some(CellEdit::Formula(f)) => {
+                out.push('=');
+                f.write_source(self, out);
+                return;
+            }
+            Some(CellEdit::Text(text)) => out.push_str(text),
+            None => self.write_file_text(r, c, out),
+        }
+        if out[start..].starts_with(['=', '\'']) {
+            out.insert(start, '\'');
+        }
+    }
+
+    /// The text of a cell as stored in the file (unquoted and decoded).
+    fn write_file_text(&self, r: Id, c: Id, out: &mut String) {
+        if let (Some(base), true) = (&self.base, r < FIRST_ADDED && c < FIRST_ADDED) {
             base.write_raw_text(Row(base_index(r)), Col(base_index(c)), out);
         }
     }
 
-    /// Copies the texts of a rectangle of cells.
+    /// The cell's value as shown (a formula's result), appended to `out`.
+    /// This is what goes to other apps on the clipboard and into CSV.
+    pub fn cell_value_text(&self, row: Row, col: Col, out: &mut String) {
+        if let Some((r, c)) = self.locate(row, col) {
+            self.write_value(r, c, out);
+        }
+    }
+
+    fn write_value(&self, r: Id, c: Id, out: &mut String) {
+        if self.in_formula_column(r, c) {
+            match self.results.columns.get(&c).and_then(|v| v.get(r)) {
+                Some(v) => v.write_display(out),
+                None => out.push_str(PENDING),
+            }
+            return;
+        }
+        match self.cells.get(&(r, c)) {
+            Some(CellEdit::Formula(_)) => match self.results.cells.get(&(r, c)) {
+                Some(v) => v.as_ref().write_display(out),
+                None => out.push_str(PENDING),
+            },
+            Some(CellEdit::Text(text)) => out.push_str(text),
+            None => self.write_file_text(r, c, out),
+        }
+    }
+
+    /// Whether `(r, c)` is computed by its column's formula (every row but
+    /// the header).
+    fn in_formula_column(&self, r: Id, c: Id) -> bool {
+        self.col_formulas.contains_key(&c) && !(self.header && self.rows.get(0) == Some(r))
+    }
+
+    /// Copies the texts of a rectangle of cells, as typed (see
+    /// [`Document::cell_text`]).
     pub fn block(&self, rows: Range<u32>, cols: Range<u32>) -> Block {
+        self.block_with(rows, cols, Self::cell_text)
+    }
+
+    /// Copies the values of a rectangle of cells, as shown.
+    pub fn value_block(&self, rows: Range<u32>, cols: Range<u32>) -> Block {
+        self.block_with(rows, cols, Self::cell_value_text)
+    }
+
+    fn block_with(
+        &self,
+        rows: Range<u32>,
+        cols: Range<u32>,
+        read: fn(&Self, Row, Col, &mut String),
+    ) -> Block {
         let mut text = String::new();
         rows.map(|r| {
             cols.clone()
                 .map(|c| {
                     text.clear();
-                    self.cell_text(Row(r), Col(c), &mut text);
+                    read(self, Row(r), Col(c), &mut text);
                     text.clone()
                 })
                 .collect()
@@ -252,7 +355,9 @@ impl Document {
         }
     }
 
-    /// Sets the text of a cell, growing the sheet if it is past the end.
+    /// Sets a cell from text as typed, growing the sheet if it is past the
+    /// end: `=...` is a formula, and a leading `'` keeps the rest as text.
+    /// Cells computed by a column formula are left alone.
     pub fn set_cell(&mut self, row: Row, col: Col, text: &str) {
         self.edit(Cursor { row, col }, |d| {
             d.set_cell_in_change(row, col, text);
@@ -265,15 +370,34 @@ impl Document {
         if current == text {
             return;
         }
+        if let Some((r, c)) = self.locate(row, col)
+            && self.in_formula_column(r, c)
+        {
+            return;
+        }
         self.ensure_size(row.0 + 1, col.0 + 1);
         let (r, c) = self.locate(row, col).expect("sheet grown to fit");
+        let after = if let Some(source) = text.strip_prefix('=') {
+            CellEdit::Formula(Arc::new(Formula::compile(source, self)))
+        } else {
+            CellEdit::Text(text.strip_prefix('\'').unwrap_or(text).into())
+        };
         let before = self.cells.get(&(r, c)).cloned();
         self.record(Op::Cell {
             row: r,
             col: c,
             before,
-            after: Some(text.into()),
+            after: Some(after),
         });
+    }
+
+    /// Why the formula in a cell doesn't parse, if it has one that doesn't.
+    pub fn formula_error(&self, row: Row, col: Col) -> Option<String> {
+        let (r, c) = self.locate(row, col)?;
+        match self.cells.get(&(r, c))? {
+            CellEdit::Formula(f) => f.error().map(ToString::to_string),
+            CellEdit::Text(_) => None,
+        }
     }
 
     /// Grows the sheet with empty rows and columns to at least `rows` x `cols`.
@@ -427,6 +551,7 @@ impl Document {
                     let len = runs.iter().map(|r| r.len).sum::<u32>();
                     self.rows.remove(*at..*at + len);
                 }
+                self.dirty.rows = true;
             }
             Op::Cols { at, runs, insert } => {
                 if *insert == forward {
@@ -435,16 +560,33 @@ impl Document {
                     let len = runs.iter().map(|r| r.len).sum::<u32>();
                     self.cols.remove(*at..*at + len);
                 }
+                // Columns that appeared or went changed as a whole; areas
+                // may now cover different columns.
+                self.dirty.rows = true;
+                for run in runs {
+                    self.dirty
+                        .cols
+                        .extend((0..u64::from(run.len)).map(|k| run.first + k));
+                }
+            }
+            Op::ColFormula { col, before, after } => {
+                let to = if forward { after } else { before };
+                match to {
+                    Some(f) => self.col_formulas.insert(*col, Arc::clone(f)),
+                    None => self.col_formulas.remove(col),
+                };
+                self.dirty.cols.push(*col);
             }
         }
     }
 
-    fn set_override(&mut self, row: Id, col: Id, had: bool, text: Option<Box<str>>) {
-        let has = text.is_some();
-        match text {
-            Some(t) => self.cells.insert((row, col), t),
+    fn set_override(&mut self, row: Id, col: Id, had: bool, edit: Option<CellEdit>) {
+        let has = edit.is_some();
+        match edit {
+            Some(e) => self.cells.insert((row, col), e),
             None => self.cells.remove(&(row, col)),
         };
+        self.dirty.cells.push((row, col));
         let delta = i64::from(has) - i64::from(had);
         bump(&mut self.edited_rows, row, delta);
         bump(&mut self.edited_cols, col, delta);
@@ -500,13 +642,265 @@ impl Document {
     /// A consistent copy for writing on another thread. Cheap: it shares the
     /// file and copies only the edits.
     pub fn snapshot(&self) -> Snapshot {
+        let mut value = String::new();
+        let cells = self
+            .cells
+            .iter()
+            .map(|(&(r, c), edit)| {
+                let text: Box<str> = match edit {
+                    CellEdit::Text(t) => t.clone(),
+                    CellEdit::Formula(_) => {
+                        value.clear();
+                        self.write_value(r, c, &mut value);
+                        value.as_str().into()
+                    }
+                };
+                ((r, c), text)
+            })
+            .collect();
+        let formula_cols = self
+            .col_formulas
+            .keys()
+            .map(|&c| (c, self.results.columns.get(&c).cloned().unwrap_or_default()))
+            .collect();
+        let formulas = self.col_formulas.len()
+            + self
+                .cells
+                .values()
+                .filter(|e| matches!(e, CellEdit::Formula(_)))
+                .count();
         Snapshot::new(
             self.table().cloned(),
             self.rows.clone(),
             self.cols.clone(),
-            self.cells.clone(),
+            cells,
             self.edited_rows.clone(),
+            write::Computed {
+                columns: formula_cols,
+                header_row: self.header.then(|| self.rows.get(0)).flatten(),
+                formulas,
+            },
         )
+    }
+
+    // ----- Formulas -----
+
+    /// Whether the first row is a header row.
+    pub fn header(&self) -> bool {
+        self.header
+    }
+
+    /// Sets whether the first row is a header row: its names are what
+    /// formulas call columns, and column formulas skip it.
+    pub fn set_header(&mut self, header: bool) {
+        if self.header != header {
+            self.header = header;
+            self.dirty.all = true;
+        }
+    }
+
+    /// Whether any cell or column has a formula.
+    pub fn has_formulas(&self) -> bool {
+        !self.col_formulas.is_empty()
+            || self
+                .cells
+                .values()
+                .any(|e| matches!(e, CellEdit::Formula(_)))
+    }
+
+    /// The column called `name`: by header name, else by letter (`C`).
+    pub fn column_by_name(&self, name: &str) -> Option<Col> {
+        let id = self
+            .column_named(name)
+            .or_else(|| Col::from_name(name).and_then(|c| self.cols.get(c.0)))?;
+        self.cols.position(id).map(Col)
+    }
+
+    /// Whether column `col` has a column formula.
+    pub fn is_formula_column(&self, col: Col) -> bool {
+        self.cols
+            .get(col.0)
+            .is_some_and(|c| self.col_formulas.contains_key(&c))
+    }
+
+    /// Whether the cell at `(row, col)` is computed by its column's formula.
+    pub fn is_computed(&self, row: Row, col: Col) -> bool {
+        self.locate(row, col)
+            .is_some_and(|(r, c)| self.in_formula_column(r, c))
+    }
+
+    /// The formula of column `col`, as it would be typed now.
+    pub fn column_formula(&self, col: Col) -> Option<String> {
+        let f = self.col_formulas.get(&self.cols.get(col.0)?)?;
+        let mut out = String::new();
+        f.write_source(self, &mut out);
+        Some(out)
+    }
+
+    /// `:col name = formula`: gives column `name` a column formula. A name
+    /// no column has (with a header row) becomes a new column at the end.
+    /// Returns the column, or why it can't.
+    pub fn set_column_formula(
+        &mut self,
+        name: &str,
+        source: &str,
+        cursor: Cursor,
+    ) -> Result<Col, String> {
+        let existing = self.column_by_name(name);
+        let letter = Col::from_name(name);
+        if existing.is_none() && !self.header && letter.is_none() {
+            return Err(format!(
+                "no column {name} (without a header row, name a column by letter)"
+            ));
+        }
+        if let Err(e) = crate::formula::parse(source) {
+            return Err(e.to_string());
+        }
+        let mut result = Ok(Col(0));
+        self.edit(cursor, |d| {
+            let col = existing.unwrap_or_else(|| {
+                if let Some(c) = letter.filter(|_| !d.header) {
+                    d.ensure_size(d.rows.len(), c.0 + 1);
+                    return c;
+                }
+                let at = Col(d.cols.len());
+                let header = vec![vec![name.to_owned()]];
+                let run = d.new_ids(1);
+                d.record(Op::Cols {
+                    at: at.0,
+                    runs: vec![run],
+                    insert: true,
+                });
+                d.fill_in_change(0, at.0, &header);
+                at
+            });
+            let id = d.cols.get(col.0).expect("the column exists");
+            let formula = Arc::new(Formula::compile(source, d));
+            let before = d.col_formulas.get(&id).cloned();
+            d.record(Op::ColFormula {
+                col: id,
+                before,
+                after: Some(formula),
+            });
+            result = Ok(col);
+        });
+        result
+    }
+
+    /// `:col! name`: removes column `name`'s formula; its cells show what
+    /// they held before.
+    pub fn remove_column_formula(&mut self, name: &str, cursor: Cursor) -> Result<Col, String> {
+        let col = self
+            .column_by_name(name)
+            .ok_or_else(|| format!("no column {name}"))?;
+        let id = self.cols.get(col.0).expect("found by position");
+        let before = self
+            .col_formulas
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("column {name} has no formula"))?;
+        self.edit(cursor, |d| {
+            d.record(Op::ColFormula {
+                col: id,
+                before: Some(before),
+                after: None,
+            });
+        });
+        Ok(col)
+    }
+
+    // ----- Recalculation -----
+
+    /// Whether formulas need recomputing.
+    pub fn needs_recalc(&self) -> bool {
+        !self.dirty.is_empty() && self.has_formulas_or_results()
+    }
+
+    fn has_formulas_or_results(&self) -> bool {
+        self.has_formulas() || !self.results.cells.is_empty() || !self.results.columns.is_empty()
+    }
+
+    /// The recalculation for everything changed since the last one, to run
+    /// on another thread. `None` if nothing needs it.
+    pub fn recalc_job(&mut self) -> Option<RecalcJob> {
+        if !self.needs_recalc() {
+            self.dirty = Dirty::default();
+            return None;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        Some(RecalcJob::new(
+            Inputs {
+                table: self.table().cloned(),
+                rows: self.rows.clone(),
+                cols: self.cols.clone(),
+                header: self.header,
+                cells: self.cells.clone(),
+                col_formulas: self.col_formulas.clone(),
+            },
+            self.results.clone(),
+            self.base_cols.clone(),
+            dirty,
+        ))
+    }
+
+    /// Takes a finished recalculation's values.
+    pub fn finish_recalc(&mut self, done: RecalcDone) {
+        self.results = done.results;
+        self.base_cols.extend(done.base);
+    }
+
+    /// Recalculates now, on this thread: for tests and for tools that don't
+    /// draw.
+    pub fn recalc_now(&mut self) {
+        while let Some(job) = self.recalc_job() {
+            self.finish_recalc(job.run());
+        }
+    }
+}
+
+impl Layout for Document {
+    fn row_id(&self, pos: u32) -> Option<Id> {
+        self.rows.get(pos)
+    }
+
+    fn col_id(&self, pos: u32) -> Option<Id> {
+        self.cols.get(pos)
+    }
+
+    fn row_pos(&self, id: Id) -> Option<u32> {
+        self.rows.position(id)
+    }
+
+    fn col_pos(&self, id: Id) -> Option<u32> {
+        self.cols.position(id)
+    }
+
+    fn column_named(&self, name: &str) -> Option<Id> {
+        if !self.header {
+            return None;
+        }
+        let mut text = String::new();
+        (0..self.cols.len()).find_map(|c| {
+            text.clear();
+            self.write_column_name(self.cols.get(c)?, &mut text);
+            text.trim()
+                .eq_ignore_ascii_case(name.trim())
+                .then(|| self.cols.get(c))
+                .flatten()
+        })
+    }
+
+    fn write_column_name(&self, col: Id, out: &mut String) -> bool {
+        let Some(header) = self.rows.get(0).filter(|_| self.header) else {
+            return false;
+        };
+        let start = out.len();
+        match self.cells.get(&(header, col)) {
+            Some(CellEdit::Text(t)) => out.push_str(t),
+            Some(CellEdit::Formula(_)) => return false,
+            None => self.write_file_text(header, col, out),
+        }
+        out.len() > start
     }
 }
 
@@ -535,13 +929,33 @@ impl CellSource for Document {
         let Some((r, c)) = self.locate(row, col) else {
             return Align::Left;
         };
-        if let Some(text) = self.cells.get(&(r, c)) {
+        let computed = self.in_formula_column(r, c);
+        if computed || self.cells.contains_key(&(r, c)) {
+            let value = if computed {
+                self.results.columns.get(&c).and_then(|v| v.get(r))
+            } else {
+                match self.cells.get(&(r, c)) {
+                    Some(CellEdit::Formula(_)) => {
+                        self.results.cells.get(&(r, c)).map(Value::as_ref)
+                    }
+                    Some(CellEdit::Text(t)) => Some(ValueRef::Text(t)),
+                    None => None,
+                }
+            };
             let start = out.len();
-            out.extend(text.chars().map(|ch| match ch {
-                '\n' => '↵',
-                '\r' => ' ',
-                ch => ch,
-            }));
+            match value {
+                Some(ValueRef::Number(x)) => {
+                    crate::formula::write_number(x, out);
+                    return Align::Right;
+                }
+                Some(ValueRef::Text(t)) => out.extend(t.chars().map(|ch| match ch {
+                    '\n' => '↵',
+                    '\r' => ' ',
+                    ch => ch,
+                })),
+                Some(v) => v.write_display(out),
+                None => out.push_str(PENDING),
+            }
             return if looks_numeric(&out.as_bytes()[start..]) {
                 Align::Right
             } else {
@@ -560,8 +974,20 @@ impl CellSource for Document {
         let Some((r, c)) = self.locate(row, col) else {
             return true;
         };
-        if let Some(text) = self.cells.get(&(r, c)) {
-            return text.is_empty();
+        if self.in_formula_column(r, c) {
+            return self
+                .results
+                .columns
+                .get(&c)
+                .and_then(|v| v.get(r))
+                .is_some_and(|v| v == ValueRef::Empty);
+        }
+        match self.cells.get(&(r, c)) {
+            Some(CellEdit::Text(text)) => return text.is_empty(),
+            Some(CellEdit::Formula(_)) => {
+                return self.results.cells.get(&(r, c)) == Some(&Value::Empty);
+            }
+            None => {}
         }
         match &self.base {
             Some(base) if r < FIRST_ADDED && c < FIRST_ADDED => {
@@ -580,12 +1006,20 @@ impl CellSource for Document {
         let Some(c) = self.cols.get(col.0) else {
             return row;
         };
-        if !self.rows.is_identity() || c >= FIRST_ADDED || self.edited_cols.contains_key(&c) {
+        if !self.rows.is_identity()
+            || c >= FIRST_ADDED
+            || self.edited_cols.contains_key(&c)
+            || self.col_formulas.contains_key(&c)
+        {
             return row;
         }
         base.same_emptiness_until(row, Col(base_index(c)), direction)
     }
 }
+
+#[cfg(test)]
+#[path = "calc_tests.rs"]
+mod calc_tests;
 
 #[cfg(test)]
 mod tests {

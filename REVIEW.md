@@ -118,6 +118,56 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   been tried. It is covered by headless keystroke tests, and the window
   renders.
 
+## M3
+
+- [x] **Empty counts as 0** (decided): `empty + 1` is 1, `upper(empty)` is
+  `""`, `empty < 1` is true. `sum`, `avg` and the other folds skip empty
+  cells, so `avg` averages only the filled ones. A formula that is just a
+  reference to an empty cell (`=A9`) shows empty, not 0.
+- [x] **Relative and absolute references** (decided): `A1` moves when a
+  yanked formula is put elsewhere; `$` pins. Putting after a delete (`dd`
+  then `"1p`) doesn't move references, like a cut. A reference moved off the
+  sheet becomes `#REF`, which can also be typed.
+- [ ] **In column formulas `A1` is a fixed cell.** There is no "previous
+  row" reference yet, so running totals need a later feature.
+- [ ] **A cell formula reads its own cell as empty**, so `=sum(price)` typed
+  into the price column totals the other rows instead of being a cycle.
+- [ ] **Cell formulas use a tree-walking evaluator**, not the planned
+  bytecode VM. Measure before building the VM.
+- [ ] **Formulas are lost when saving to CSV**: `:w` writes their values and
+  says how many. They survive in the `.geisty` format (M4).
+- [ ] **One edit under a whole-column `sum` over 15.5M rows takes 6.9 ms**,
+  over the 1 ms budget (the sum is recomputed). Incremental sums would fix
+  it; edits that `sum` doesn't read stay at about 0.01 ms.
+- [ ] **Rows as wide as the file, or new rows, are written at full width**
+  after a column is added (`b,10,` rather than `b,10`). Shorter, ragged rows
+  keep their length.
+- [ ] **Cells under a column formula can't be typed over**: `i` says which
+  formula computes them, and `x`, puts and clears skip them silently.
+- [ ] **Copying gives other apps values, and puts inside geisty keep
+  formulas.** Text pasted from another app that starts with `=` becomes a
+  formula.
+- [ ] **Text in the file that starts with `=` stays text**, and edits as
+  `'=...`.
+- [ ] **Column resizing is still in M5** (`=` fits, `<`/`>` resize). Asked
+  whether to pull it into M3; no answer yet.
+- [ ] **Not done yet:** sheet references (`orders.price`), `:flatten`, and
+  a formula bar. `:col name` shows a column's formula in the status line.
+
+## Measured (M3, M2 MacBook, release build)
+
+Measured with `cargo run --release -p geisty-core --example formula` on the
+1 GB, 15.5M-row file:
+
+- `:col total = price * qty`: **0.5–0.75 s** the first time (most of it
+  parsing the two file columns), then **27–93 ms** to recompute.
+- Text concatenation column, first time: about **950 ms**.
+- Editing one `qty` and updating `total`: **1.1 ms**.
+- Adding `=sum(total)`: **22 ms**; then editing a `qty`: **6.9 ms**.
+- An edit nothing reads: **0.01 ms**.
+- In the window: `:col double = amount * 2`, a typed `=sum(amount)` and `:w`
+  all worked; the file came back with values and the message about formulas.
+
 ## Measured (M0, M2 MacBook, release build)
 
 - Building a full 4K frame's instance lists, 5M rows deep: **45 µs**,

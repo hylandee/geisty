@@ -107,17 +107,45 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   - column names written bare, or as `{first name}` when they contain spaces
   - references to other sheets in the same workbook as `orders.price`
   - built-in regex functions
+- **Values:** empty, number, text, bool or error (`#DIV/0`, `#VALUE`, `#REF`,
+  `#NAME`, `#CYCLE`, `#ARGS`, `#REGEX`, `#SYNTAX`, `#NUM`).
+  - Empty counts as 0 in arithmetic and number functions, as `""` in text
+    functions, and as the other side's zero in comparisons (as in Excel).
+    Folds such as `sum`, `avg` and `count` skip it.
+  - Text in arithmetic is `#VALUE`; CSV text never becomes a bool.
+  - Chunks of values are 4096 `f64` slots. Anything that isn't a number is
+    NaN-boxed: a tag for empty, bool, error, or text (an index into the
+    chunk's own text arena). There is no allocation per cell.
+- **References** are bound to row and column ids, so they follow sorts, moves
+  and inserts, and become `#REF` when their target is deleted.
+  - `A1` is relative and `$A$1`, `$A1`, `A$1` pin the column, the row or
+    both, as in Excel. Putting a yanked formula elsewhere moves its relative
+    parts by the distance (`yy3p` fills down). A put after a delete keeps
+    references as they were, like a cut.
+  - In a column formula, `A1` always means that cell; bare column names are
+    the per-row references.
+  - Formulas that don't parse are kept exactly as typed and show `#SYNTAX`.
+- **Input:** a cell typed as `=...` is a formula; a leading `'` keeps the rest
+  as text. Cells under a column formula can't be typed over.
 - **Evaluation:**
-  - Formulas are parsed into a typed AST.
-  - Column formulas compile to vectorised kernels that work through 4096-row
-    chunks in parallel on rayon.
-  - Cell formulas run on a small bytecode VM.
+  - Formulas are parsed into a typed AST, then bound to ids.
+  - Column formulas run as vector kernels over 4096-row chunks in parallel on
+    rayon. Parts that don't depend on the row are worked out once first.
+  - Cell formulas are evaluated by walking the tree. (The plan said bytecode
+    VM; a tree walk is simpler and cell formulas are few, so a VM can wait
+    until a profile asks for one.)
+  - A cell formula reads its own cell as empty, so `=sum(price)` inside the
+    price column sums the others rather than being a cycle.
   - No JIT for now.
 - **Recalculation:**
-  - A dependency graph treats each formula column as one node and indexes cell
-    ranges with an interval index.
-  - Only dirty chunks are recomputed.
-  - A circular reference becomes a `#CYCLE` error and never hangs the app.
+  - Runs off the main thread on a snapshot of the inputs (`RecalcJob`),
+    one at a time; the main thread swaps the results in. `:w` waits for it.
+  - The graph has one node per cell formula and per column formula, sorted
+    topologically; whatever is left over is in a cycle and shows `#CYCLE`.
+    It never hangs the app.
+  - Changes propagate: a column formula recomputes only the chunks (or added
+    rows) whose inputs changed, unless it reads outside its own row.
+  - File columns are parsed into number chunks once, in parallel, and kept.
 - **Lua (after v1):** an optional extension layer only, using mlua and LuaJIT.
   It covers user functions, commands and config. Formulas are never evaluated
   by Lua. Core keeps a function-registry seam so Lua can plug in.

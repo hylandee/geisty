@@ -8,10 +8,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use geisty_core::csv::{CsvTable, HeaderRow, Summary};
-use geisty_core::doc::{Document, Snapshot, WriteReport};
+use geisty_core::doc::{Document, RecalcDone, RecalcJob, Snapshot, WriteReport};
 use geisty_core::{
     Align, CellSource, Col, ColumnLayout, Cursor, Direction, GridMetrics, GridSize, Row, Viewport,
 };
@@ -159,6 +159,10 @@ pub struct Pane {
     /// How long until the sheet could be shown, in milliseconds.
     opened_ms: f64,
     saving: bool,
+    /// When the running recalculation started, if one is running.
+    recalculating: Option<Instant>,
+    /// A `:w` waiting for formulas to finish: path, force, quit.
+    write_after_recalc: Option<(Option<String>, bool, bool)>,
 }
 
 impl Pane {
@@ -185,6 +189,8 @@ impl Pane {
             load_started: None,
             opened_ms: 0.0,
             saving: false,
+            recalculating: None,
+            write_after_recalc: None,
         };
         pane.relayout();
         pane
@@ -365,8 +371,39 @@ impl Pane {
         effect
     }
 
+    /// The recalculation formulas need, if any and none is running. Run it
+    /// off the main thread and pass the result to [`Pane::recalc_done`].
+    pub fn take_recalc(&mut self) -> Option<RecalcJob> {
+        if self.recalculating.is_some() {
+            return None;
+        }
+        let job = self.doc.recalc_job()?;
+        self.recalculating = Some(Instant::now());
+        Some(job)
+    }
+
+    /// Takes a finished recalculation's values. A `:w` that was waiting for
+    /// them starts now.
+    pub fn recalc_done(&mut self, done: RecalcDone) -> PaneEffect {
+        self.doc.finish_recalc(done);
+        self.recalculating = None;
+        if !self.doc.needs_recalc()
+            && let Some((path, force, quit)) = self.write_after_recalc.take()
+        {
+            return self.write(path, force, quit);
+        }
+        PaneEffect::Redraw
+    }
+
+    /// Notes that a recalculation couldn't be started.
+    pub fn recalc_failed(&mut self) {
+        self.recalculating = None;
+        self.message = Some("Couldn't start calculating formulas".to_owned());
+    }
+
     /// Starts `:w`: checks the target, then hands a snapshot to a
-    /// background save.
+    /// background save. Waits for formulas first, so their values are
+    /// current.
     fn write(&mut self, path: Option<String>, force: bool, quit: bool) -> PaneEffect {
         let fail = |pane: &mut Self, message: &str| {
             pane.message = Some(message.to_owned());
@@ -374,6 +411,10 @@ impl Pane {
         };
         if self.saving {
             return fail(self, "Still writing the last save");
+        }
+        if self.recalculating.is_some() || self.doc.needs_recalc() {
+            self.write_after_recalc = Some((path, force, quit));
+            return fail(self, "Calculating; writing when done…");
         }
         if self.load == LoadState::Indexing {
             return fail(self, "Can't write while the file is loading");
@@ -430,6 +471,14 @@ impl Pane {
                     job.rows,
                     report.bytes
                 );
+                if report.formulas > 0 {
+                    let _ = write!(
+                        message,
+                        " ({} formula{} written as values: CSV holds no formulas)",
+                        report.formulas,
+                        if report.formulas == 1 { "" } else { "s" }
+                    );
+                }
                 if report.lost_chars > 0 {
                     let _ = write!(
                         message,
@@ -474,6 +523,7 @@ impl Pane {
     /// Pins the first row as a header, or unpins it.
     fn set_header(&mut self, header: HeaderRow) {
         self.header = header;
+        self.doc.set_header(header == HeaderRow::Present);
         let rows = self.doc.size().rows;
         self.viewport.frozen_rows = u32::from(header == HeaderRow::Present && rows > 1);
         self.clamp_scroll();
@@ -553,6 +603,13 @@ impl Pane {
                 out.push_str(" cols");
                 if self.load == LoadState::Summarizing {
                     out.push_str("  reading…");
+                }
+                // Only recalculations long enough to notice.
+                if self
+                    .recalculating
+                    .is_some_and(|t| t.elapsed() > Duration::from_millis(100))
+                {
+                    out.push_str("  calculating…");
                 }
             }
         }
@@ -874,6 +931,31 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
             "name,n\r\nfoo,10\r\nbar,2\r\n"
+        );
+    }
+
+    #[test]
+    fn write_waits_for_formulas_and_writes_their_values() {
+        let dir = TempDir::new("formulas");
+        let path = dir.file("data.csv", "price,qty\n2,3\n4,5\n");
+        let mut pane = open(&path);
+        type_keys(&mut pane, ":col total = price * qty<CR>");
+        let effects = type_keys(&mut pane, ":w<CR>");
+        assert!(matches!(effects.last(), Some(PaneEffect::Redraw)));
+        assert_eq!(left(&pane), "Calculating; writing when done…");
+        let job = pane.take_recalc().expect("formulas to compute");
+        assert!(pane.take_recalc().is_none(), "one at a time");
+        let PaneEffect::Save(save) = pane.recalc_done(job.run()) else {
+            panic!("the waiting write starts");
+        };
+        pane.on_saved(save.run());
+        assert_eq!(
+            left(&pane),
+            "\"data.csv\" 3L, 29B written (1 formula written as values: CSV holds no formulas)"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            "price,qty,total\n2,3,6\n4,5,20\n"
         );
     }
 

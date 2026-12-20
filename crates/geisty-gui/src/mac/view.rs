@@ -358,6 +358,41 @@ impl GridView {
                 self.save_in_background(job);
             }
         }
+        self.recalc_in_background();
+    }
+
+    /// Recalculates formulas on their own thread, if edits need it, and
+    /// takes the values back on the main thread. One runs at a time; edits
+    /// made meanwhile are picked up by the next.
+    fn recalc_in_background(&self) {
+        let mut job = None;
+        self.with_state(|s| job = s.pane.take_recalc());
+        let Some(job) = job else { return };
+        let mtm = self.mtm();
+        let view = Arc::new(MainThreadBound::new(self.retain(), mtm));
+        let spawned = std::thread::Builder::new()
+            .name("geisty-calc".to_owned())
+            .spawn(move || {
+                let done = job.run();
+                DispatchQueue::main().exec_async(move || {
+                    let mtm =
+                        MainThreadMarker::new().expect("the main queue runs on the main thread");
+                    view.get(mtm).on_recalc(done);
+                });
+            });
+        if spawned.is_err() {
+            // Out of threads: values stay as they were until the next edit.
+            self.with_state(|s| s.pane.recalc_failed());
+        }
+    }
+
+    fn on_recalc(&self, done: geisty_core::doc::RecalcDone) {
+        let mut effect = PaneEffect::Redraw;
+        self.with_state(|s| {
+            effect = s.pane.recalc_done(done);
+            s.dirty = true;
+        });
+        self.apply(effect);
     }
 
     /// Writes the file on its own thread, so a big save never stalls

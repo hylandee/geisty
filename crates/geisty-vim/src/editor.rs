@@ -501,7 +501,6 @@ impl Vim {
         }
         let size = env.doc.size();
         let Cursor { row, col } = self.cursor;
-        let n = n as usize;
         match reg.shape {
             Shape::Rows => {
                 let at = if after && size.rows > 0 {
@@ -509,13 +508,12 @@ impl Vim {
                 } else {
                     row.0
                 };
-                let block: Block = reg
-                    .block
-                    .iter()
-                    .cycle()
-                    .take(reg.block.len() * n)
-                    .cloned()
-                    .collect();
+                let height = u32::try_from(reg.block.len()).unwrap_or(u32::MAX);
+                let mut block = Block::with_capacity(reg.block.len() * n as usize);
+                for k in 0..n {
+                    let top = at.saturating_add(height.saturating_mul(k));
+                    block.extend(reg.block_at(top, 0).iter().cloned());
+                }
                 env.doc.insert_rows(Row(at), &block);
                 self.cursor = Cursor::new(at, col.0);
             }
@@ -525,15 +523,18 @@ impl Vim {
                 } else {
                     col.0
                 };
-                let block: Block = reg
-                    .block
-                    .iter()
-                    .map(|r| r.iter().cycle().take(r.len() * n).cloned().collect())
+                let width = reg.block.iter().map(Vec::len).max().unwrap_or(0);
+                let width = u32::try_from(width).unwrap_or(u32::MAX);
+                let copies: Vec<_> = (0..n)
+                    .map(|k| reg.block_at(0, at.saturating_add(width.saturating_mul(k))))
+                    .collect();
+                let block: Block = (0..reg.block.len())
+                    .map(|i| copies.iter().flat_map(|c| c[i].iter().cloned()).collect())
                     .collect();
                 env.doc.insert_cols(Col(at), &block);
                 self.cursor = Cursor::new(row.0, at);
             }
-            Shape::Cells => env.doc.fill(row.0, col.0, &reg.block),
+            Shape::Cells => env.doc.fill(row.0, col.0, &reg.block_at(row.0, col.0)),
         }
         Effect::Changed
     }
@@ -579,6 +580,16 @@ impl Vim {
         at_end: bool,
         env: &mut Env<'_>,
     ) -> Effect {
+        if env.doc.is_computed(at.row, at.col) {
+            // Whatever led here (`o` adding a row, say) still happened.
+            env.doc.commit();
+            self.cursor = at;
+            let name = column_label(env.doc, at.col);
+            let formula = env.doc.column_formula(at.col).unwrap_or_default();
+            return Effect::Message(format!(
+                "{name} is computed by :col {name} = {formula} (:col! {name} removes it)"
+            ));
+        }
         env.doc.begin(self.cursor);
         let mut original = String::new();
         env.doc.cell_text(at.row, at.col, &mut original);
@@ -617,6 +628,7 @@ impl Vim {
                     env.doc.set_cell(at.row, at.col, &text);
                 }
                 env.doc.commit();
+                let error = env.doc.formula_error(at.row, at.col);
                 self.last_change.clone_from(&self.recording);
                 let size = env.doc.size();
                 let (r, c) = (at.row.0, at.col.0);
@@ -628,7 +640,9 @@ impl Vim {
                     Then::Up => Cursor::new(r.saturating_sub(1), c),
                     Then::Right => Cursor::new(r, (c + 1).min(size.cols)),
                 };
-                Effect::Changed
+                error.map_or(Effect::Changed, |e| {
+                    Effect::Message(format!("Formula: {e}"))
+                })
             }
             Outcome::Cancel => {
                 self.cursor = editing.before;
@@ -910,6 +924,7 @@ impl Vim {
                 let to = env.doc.travel(count());
                 self.history(to, "Already at newest change", env)
             }
+            ("col" | "column", _) => self.column_command(rest, bang, env),
             ("set" | "se", "header") => Effect::Run(ExCommand::SetHeader(HeaderRow::Present)),
             ("set" | "se", "noheader") => Effect::Run(ExCommand::SetHeader(HeaderRow::Absent)),
             ("set" | "se", "clipboard=" | "clipboard=unnamed" | "clipboard=unnamedplus") => {
@@ -917,6 +932,46 @@ impl Vim {
                 Effect::CommandLine
             }
             _ => Effect::Message(format!("Not an editor command: {text}")),
+        }
+    }
+
+    /// `:col name = formula`, `:col name` (show it) and `:col! name`
+    /// (remove it).
+    fn column_command(&mut self, rest: &str, bang: bool, env: &mut Env<'_>) -> Effect {
+        let unbrace = |n: &str| {
+            let n = n.trim();
+            n.strip_prefix('{')
+                .and_then(|n| n.strip_suffix('}'))
+                .unwrap_or(n)
+                .trim()
+                .to_owned()
+        };
+        let (name, source) = match rest.split_once('=') {
+            Some((name, source)) => (unbrace(name), Some(source.trim())),
+            None => (unbrace(rest), None),
+        };
+        if name.is_empty() {
+            return Effect::Message("Usage: :col name = formula".into());
+        }
+        let result = match (bang, source) {
+            (true, _) => env.doc.remove_column_formula(&name, self.cursor),
+            (false, Some(source)) => env.doc.set_column_formula(&name, source, self.cursor),
+            (false, None) => {
+                return Effect::Message(match env.doc.column_by_name(&name) {
+                    Some(col) => match env.doc.column_formula(col) {
+                        Some(f) => format!(":col {name} = {f}"),
+                        None => format!("{name} has no formula"),
+                    },
+                    None => format!("No column {name}"),
+                });
+            }
+        };
+        match result {
+            Ok(col) => {
+                self.cursor.col = col;
+                Effect::Changed
+            }
+            Err(e) => Effect::Message(format!("E: {e}")),
         }
     }
 
@@ -969,29 +1024,40 @@ fn is_change(command: Command) -> bool {
     }
 }
 
+/// How messages name a column: its header, else its letter.
+fn column_label(doc: &Document, col: Col) -> String {
+    let mut name = String::new();
+    if doc.header() {
+        doc.cell_value_text(Row(0), col, &mut name);
+    }
+    if name.is_empty() {
+        col.write_name(&mut name);
+    }
+    name
+}
+
 fn read_region(doc: &Document, region: &Region) -> Register {
     let size = doc.size();
-    match region {
-        Region::Rows(r) => {
-            let mut block = doc.block(r.clone(), 0..size.cols);
-            for row in &mut block {
-                while row.last().is_some_and(String::is_empty) {
-                    row.pop();
-                }
-            }
-            Register {
-                shape: Shape::Rows,
-                block,
+    let (shape, rows, cols): (_, Range<u32>, Range<u32>) = match region {
+        Region::Rows(r) => (Shape::Rows, r.clone(), 0..size.cols),
+        Region::Cols(c) => (Shape::Cols, 0..size.rows, c.clone()),
+        Region::Cells(r, c) => (Shape::Cells, r.clone(), c.clone()),
+    };
+    let mut block = doc.block(rows.clone(), cols.clone());
+    let origin = Some((rows.start, cols.start));
+    let mut shown = doc.value_block(rows, cols);
+    if shape == Shape::Rows {
+        for row in block.iter_mut().chain(shown.iter_mut()) {
+            while row.last().is_some_and(String::is_empty) {
+                row.pop();
             }
         }
-        Region::Cols(c) => Register {
-            shape: Shape::Cols,
-            block: doc.block(0..size.rows, c.clone()),
-        },
-        Region::Cells(r, c) => Register {
-            shape: Shape::Cells,
-            block: doc.block(r.clone(), c.clone()),
-        },
+    }
+    Register {
+        shape,
+        shown: (shown != block).then_some(shown),
+        origin,
+        block,
     }
 }
 

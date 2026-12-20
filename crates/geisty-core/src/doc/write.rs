@@ -13,6 +13,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use super::base_index;
+use super::calc::ColumnValues;
 use super::order::{FIRST_ADDED, Id, Order};
 use crate::coord::Row;
 use crate::csv::{CsvTable, Dialect, FieldSpan, write_quoted_field};
@@ -24,8 +25,21 @@ pub struct Snapshot {
     table: Option<Arc<CsvTable>>,
     rows: Order,
     cols: Order,
+    /// Text to write for edited cells (formula cells as their values).
     cells: FxHashMap<(Id, Id), Box<str>>,
     edited_rows: FxHashMap<Id, u32>,
+    computed: Computed,
+}
+
+/// Formula values a snapshot writes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Computed {
+    /// Column formulas' values, by column.
+    pub(crate) columns: FxHashMap<Id, Arc<ColumnValues>>,
+    /// The header row, which column formulas skip.
+    pub(crate) header_row: Option<Id>,
+    /// How many formulas are written as values.
+    pub(crate) formulas: usize,
 }
 
 /// What a write did that the user should hear about.
@@ -35,6 +49,8 @@ pub struct WriteReport {
     pub bytes: u64,
     /// Characters the file's encoding can't represent, written as `?`.
     pub lost_chars: usize,
+    /// Formulas written as their values (CSV holds no formulas).
+    pub formulas: usize,
 }
 
 impl Snapshot {
@@ -44,6 +60,7 @@ impl Snapshot {
         cols: Order,
         cells: FxHashMap<(Id, Id), Box<str>>,
         edited_rows: FxHashMap<Id, u32>,
+        computed: Computed,
     ) -> Self {
         Self {
             table,
@@ -51,7 +68,23 @@ impl Snapshot {
             cols,
             cells,
             edited_rows,
+            computed,
         }
+    }
+
+    /// The text to write for a cell that doesn't come from the file: an
+    /// edit, or a column formula's value.
+    fn written_text<'a>(&'a self, id: Id, cid: Id, buf: &'a mut String) -> Option<&'a str> {
+        if Some(id) != self.computed.header_row
+            && let Some(values) = self.computed.columns.get(&cid)
+        {
+            buf.clear();
+            if let Some(v) = values.get(id) {
+                v.write_display(buf);
+            }
+            return Some(buf.as_str());
+        }
+        self.cells.get(&(id, cid)).map(AsRef::as_ref)
     }
 
     fn dialect(&self) -> Dialect {
@@ -87,7 +120,8 @@ impl Snapshot {
             .filter(|&id| id < FIRST_ADDED)
             .collect();
         edited.sort_unstable();
-        let raw_ok = self.cols.is_identity();
+        w.report.formulas = self.computed.formulas;
+        let raw_ok = self.cols.is_identity() && self.computed.columns.is_empty();
         for run in self.rows.runs() {
             let end = run.first + u64::from(run.len);
             let mut id = run.first;
@@ -157,16 +191,19 @@ impl Snapshot {
             &[]
         };
         let original_fields = spans.len();
-        // Write as many fields as the row had, or up to its last non-empty
-        // cell; a new row gets the sheet's full width.
-        let count = if base.is_none() {
+        let mut buf = String::new();
+        // A new row, or one as wide as the file's rows, gets the sheet's full
+        // width (so an added column stays aligned). A row that was short in
+        // the file keeps its fields, or up to its last non-empty cell.
+        let full = base.is_none_or(|(table, _)| original_fields >= table.initial_width() as usize);
+        let count = if full {
             self.cols.len()
         } else {
             (0..self.cols.len())
                 .rev()
                 .find(|&c| {
                     let cid = self.cols.get(c).expect("c < len");
-                    match self.cells.get(&(id, cid)) {
+                    match self.written_text(id, cid, &mut buf) {
                         Some(text) => !text.is_empty(),
                         None => cid < FIRST_ADDED && (base_index(cid) as usize) < original_fields,
                     }
@@ -179,7 +216,7 @@ impl Snapshot {
                 line.push(dialect.delimiter);
             }
             let cid = self.cols.get(c).expect("c < len");
-            if let Some(text) = self.cells.get(&(id, cid)) {
+            if let Some(text) = self.written_text(id, cid, &mut buf) {
                 lost += write_quoted_field(text, dialect, line);
             } else if cid < FIRST_ADDED
                 && let Some(span) = spans.get(base_index(cid) as usize)

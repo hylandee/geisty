@@ -20,6 +20,8 @@ memchr = { version = "2.8.4", default-features = false, features = ["std"] }
 memmap2 = "0.9.12"
 rayon = "1.12.0"
 rustc-hash = { version = "2.1.5", default-features = false, features = ["std"] }
+# Formulas: regular expressions (matches, extract, replace).
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 
 # macOS bindings (geisty-gui only).
 objc2 = "0.6.5"

@@ -6,10 +6,12 @@
 //! `"1`..`"8` down) and yanks to `"0`. `:set clipboard=` keeps everything
 //! internal, and then `p` uses the last yank or delete, as in plain vim.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use geisty_core::csv::{CsvTable, DialectHint};
 use geisty_core::doc::{Block, Document};
+use geisty_core::formula::shift_refs;
 use geisty_core::{CellSource, GridSize};
 
 /// The system clipboard, as plain text.
@@ -50,9 +52,17 @@ pub enum Shape {
 pub struct Register {
     /// How to put it.
     pub shape: Shape,
-    /// The cells, row by row. For [`Shape::Cols`], each row holds the
-    /// columns' cells at that height.
+    /// The cells as typed (formulas as `=...`), row by row. For
+    /// [`Shape::Cols`], each row holds the columns' cells at that height.
     pub block: Block,
+    /// The cells as shown, when that differs (formulas' values): what other
+    /// apps get on the clipboard.
+    pub shown: Option<Block>,
+    /// Where a yank's top-left cell was (row, column). Putting the block
+    /// elsewhere moves the relative references in its formulas by the
+    /// distance. `None` (deletes, other apps' text) puts formulas unchanged,
+    /// so moving cells with a delete and a put keeps what they refer to.
+    pub origin: Option<(u32, u32)>,
 }
 
 impl Register {
@@ -61,7 +71,13 @@ impl Register {
     /// quote.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
-        for (i, row) in self.block.iter().enumerate() {
+        for (i, row) in self
+            .shown
+            .as_ref()
+            .unwrap_or(&self.block)
+            .iter()
+            .enumerate()
+        {
             if i > 0 {
                 out.push('\n');
             }
@@ -99,7 +115,37 @@ impl Register {
         Self {
             shape: Shape::Cells,
             block,
+            shown: None,
+            origin: None,
         }
+    }
+
+    /// The cells to put with the top-left at (`row`, `col`): formulas with
+    /// their relative references moved, when the block was yanked from
+    /// elsewhere.
+    pub fn block_at(&self, row: u32, col: u32) -> Cow<'_, Block> {
+        let Some((from_row, from_col)) = self.origin else {
+            return Cow::Borrowed(&self.block);
+        };
+        let rows = i64::from(row) - i64::from(from_row);
+        let cols = i64::from(col) - i64::from(from_col);
+        let has_formula = self.block.iter().flatten().any(|c| c.starts_with('='));
+        if (rows, cols) == (0, 0) || !has_formula {
+            return Cow::Borrowed(&self.block);
+        }
+        Cow::Owned(
+            self.block
+                .iter()
+                .map(|r| {
+                    r.iter()
+                        .map(|cell| match cell.strip_prefix('=') {
+                            Some(f) => format!("={}", shift_refs(f, rows, cols)),
+                            None => cell.clone(),
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     /// Number of cells.
@@ -114,9 +160,11 @@ fn parse_tsv(text: &str) -> Block {
     };
     match CsvTable::from_bytes(text.as_bytes().to_vec(), hint) {
         Ok(table) => {
+            // As the other app showed them: a cell `=x+1` from a spreadsheet
+            // becomes a formula here too.
             let doc = Document::from_table(Arc::new(table));
             let GridSize { rows, cols } = doc.size();
-            doc.block(0..rows, 0..cols)
+            doc.value_block(0..rows, 0..cols)
         }
         Err(_) => vec![vec![text.to_owned()]],
     }
@@ -198,9 +246,12 @@ impl Registers {
         &mut self,
         name: Option<char>,
         kind: Kind,
-        reg: Register,
+        mut reg: Register,
         clip: &mut dyn Clipboard,
     ) {
+        if kind == Kind::Delete {
+            reg.origin = None;
+        }
         match name.and_then(Name::parse).unwrap_or(Name::Unnamed) {
             Name::Unnamed => {
                 match kind {
@@ -224,7 +275,14 @@ impl Registers {
             Name::Append(i) => {
                 let combined = match self.named[i].take() {
                     Some(mut old) if old.shape == reg.shape && reg.shape != Shape::Cols => {
+                        if old.shown.is_some() || reg.shown.is_some() {
+                            let mut shown = old.shown.take().unwrap_or_else(|| old.block.clone());
+                            shown.extend(reg.shown.unwrap_or_else(|| reg.block.clone()));
+                            old.shown = Some(shown);
+                        }
                         old.block.extend(reg.block);
+                        // Pieces from different places: put them unchanged.
+                        old.origin = None;
                         old
                     }
                     _ => reg,
@@ -284,7 +342,24 @@ mod tests {
                 .iter()
                 .map(|r| r.iter().map(|s| (*s).to_owned()).collect())
                 .collect(),
+            shown: None,
+            origin: None,
         }
+    }
+
+    #[test]
+    fn other_apps_get_values_and_puts_keep_formulas() {
+        let mut regs = Registers::default();
+        let mut clip = MemoryClipboard::default();
+        let mut reg = cells(&[&["=1+1", "x"]]);
+        reg.shown = Some(vec![vec!["2".into(), "x".into()]]);
+        regs.store(None, Kind::Yank, reg.clone(), &mut clip);
+        assert_eq!(clip.0.as_deref(), Some("2\tx"));
+        assert_eq!(
+            regs.get(None, &mut clip),
+            Some(reg),
+            "our own copy comes back whole"
+        );
     }
 
     #[test]

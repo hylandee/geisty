@@ -71,6 +71,20 @@ impl Col {
     }
 }
 
+impl Col {
+    /// The column named by uppercase letters (`A`, `AA`, ...), the inverse
+    /// of [`Col::write_name`].
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name.is_empty() || name.len() > 7 || !name.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        let n = name
+            .bytes()
+            .fold(0u64, |n, b| n * 26 + u64::from(b - b'A') + 1);
+        u32::try_from(n - 1).ok().map(Col)
+    }
+}
+
 impl Row {
     /// Appends the 1-based, user-facing number of this row to `out`.
     pub fn write_name(self, out: &mut String) {
@@ -99,6 +113,16 @@ mod tests {
         assert_eq!(col_name(701), "ZZ");
         assert_eq!(col_name(702), "AAA");
         assert_eq!(col_name(16_383), "XFD");
+    }
+
+    #[test]
+    fn column_names_parse_back() {
+        for c in [0, 25, 26, 701, 702, 16_383, u32::MAX] {
+            assert_eq!(Col::from_name(&col_name(c)), Some(Col(c)));
+        }
+        assert_eq!(Col::from_name("a"), None);
+        assert_eq!(Col::from_name(""), None);
+        assert_eq!(Col::from_name("ZZZZZZZ"), None, "past u32");
     }
 
     #[test]
