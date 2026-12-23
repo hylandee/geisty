@@ -26,10 +26,10 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::base::BaseData;
 use super::base_index;
 use super::order::{FIRST_ADDED, Id, Order};
-use crate::coord::Row;
-use crate::csv::{CsvTable, FieldSpan};
+
 use crate::formula::bind::{Formula, Layout, Node, Ref};
 use crate::formula::eval::{self, Sheet};
 use crate::formula::func::Agg;
@@ -100,7 +100,7 @@ pub(crate) type BaseColumn = Vec<Arc<Chunk>>;
 /// Everything formulas read: a copy of the document's contents.
 #[derive(Clone, Debug)]
 pub(crate) struct Inputs {
-    pub(crate) table: Option<Arc<CsvTable>>,
+    pub(crate) base: Option<BaseData>,
     pub(crate) rows: Order,
     pub(crate) cols: Order,
     pub(crate) header: bool,
@@ -403,7 +403,7 @@ impl Sheet for Ctx<'_> {
                 .get(&(row, col))
                 .cloned()
                 .unwrap_or(Value::Empty),
-            None => match &self.inp.table {
+            None => match &self.inp.base {
                 Some(table) if row < FIRST_ADDED && col < FIRST_ADDED => {
                     let (r, c) = (base_index(row), base_index(col));
                     if let Some(column) = self.base.get(&c) {
@@ -414,7 +414,7 @@ impl Sheet for Ctx<'_> {
                     }
                     let mut spans = Vec::new();
                     let mut text = String::new();
-                    table.field_text(Row(r), c, &mut spans, &mut text);
+                    table.field_text(r, c, &mut spans, &mut text);
                     ValueRef::from_cell_text(&text).to_value()
                 }
                 _ => Value::Empty,
@@ -851,7 +851,7 @@ fn compute_column(
     cyclic: bool,
 ) -> (ColumnValues, Option<Vec<Id>>) {
     let f = &node.formula;
-    let base_rows = ctx.inp.table.as_ref().map_or(0, |t| t.row_count() as usize);
+    let base_rows = ctx.inp.base.as_ref().map_or(0, |t| t.rows() as usize);
     let n_chunks = base_rows.div_ceil(CHUNK_ROWS);
     let mut values = previous.clone();
     values.base.resize(n_chunks, None);
@@ -940,7 +940,7 @@ const BULK_RANGE: u32 = 50_000;
 /// Parses the file's columns that formulas read in bulk, all in one pass
 /// over the rows, in parallel.
 fn load_base_columns(inp: &Inputs, graph: &Graph, base: &mut FxHashMap<u32, Arc<BaseColumn>>) {
-    let Some(table) = &inp.table else { return };
+    let Some(table) = &inp.base else { return };
     let mut wanted: Vec<u32> = Vec::new();
     let mut want = |c: Id| {
         if c < FIRST_ADDED && !base.contains_key(&base_index(c)) {
@@ -975,40 +975,7 @@ fn load_base_columns(inp: &Inputs, graph: &Graph, base: &mut FxHashMap<u32, Arc<
     if wanted.is_empty() {
         return;
     }
-    let total = table.row_count() as usize;
-    let per_chunk: Vec<Vec<Chunk>> = (0..total.div_ceil(CHUNK_ROWS))
-        .into_par_iter()
-        .map_init(
-            || (Vec::<FieldSpan>::new(), String::new()),
-            |(spans, text), k| {
-                let start = k * CHUNK_ROWS;
-                let n = (total - start).min(CHUNK_ROWS);
-                let mut chunks: Vec<Chunk> =
-                    wanted.iter().map(|_| Chunk::with_capacity(n)).collect();
-                for r in start..start + n {
-                    let row = Row(u32::try_from(r).expect("rows fit in u32"));
-                    let bytes = table.split_row(row, spans);
-                    for (chunk, &c) in chunks.iter_mut().zip(&wanted) {
-                        text.clear();
-                        if let Some(&span) = spans.get(c as usize) {
-                            table.write_span(bytes, span, text);
-                        }
-                        chunk.push(ValueRef::from_cell_text(text));
-                    }
-                }
-                chunks
-            },
-        )
-        .collect();
-    let mut columns: Vec<BaseColumn> = wanted
-        .iter()
-        .map(|_| Vec::with_capacity(per_chunk.len()))
-        .collect();
-    for chunks in per_chunk {
-        for (column, chunk) in columns.iter_mut().zip(chunks) {
-            column.push(Arc::new(chunk));
-        }
-    }
+    let columns = table.value_chunks(&wanted);
     for (c, column) in wanted.into_iter().zip(columns) {
         base.insert(c, Arc::new(column));
     }

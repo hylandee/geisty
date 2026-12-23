@@ -135,7 +135,8 @@ move into `docs/ARCHITECTURE.md` or get deleted.
 - [ ] **Cell formulas use a tree-walking evaluator**, not the planned
   bytecode VM. Measure before building the VM.
 - [ ] **Formulas are lost when saving to CSV**: `:w` writes their values and
-  says how many. They survive in the `.geisty` format (M4).
+  says how many. They survive in the `.geisty` format (M4), and geisty
+  restores them from the undo history when it reopens a CSV it saved.
 - [ ] **One edit under a whole-column `sum` over 15.5M rows takes 6.9 ms**,
   over the 1 ms budget (the sum is recomputed). Incremental sums would fix
   it; edits that `sum` doesn't read stay at about 0.01 ms.
@@ -153,6 +154,54 @@ move into `docs/ARCHITECTURE.md` or get deleted.
   whether to pull it into M3; no answer yet.
 - [ ] **Not done yet:** sheet references (`orders.price`), `:flatten`, and
   a formula bar. `:col name` shows a column's formula in the status line.
+
+## M4
+
+- [ ] **`.geisty` keeps cell text exactly**, not as typed numbers: `007`
+  and `1.50` stay text. Numbers that format back to their own text are
+  stored as numbers. This keeps byte-exact CSV export from `.geisty`.
+- [ ] **Formula cells are stored empty** with their formulas by position;
+  their values come from recalculating on open (a column formula over 15.5M
+  rows takes about 0.2 s the first time).
+- [ ] **A damaged chunk reads as empty** (and is counted), rather than the
+  file failing to open. Nothing tells the user yet.
+- [ ] **CSV exported from a `.geisty` file writes every row at the sheet's
+  width** (`0,,`): `.geisty` doesn't keep the ragged row lengths a CSV had.
+- [ ] **Reopening a CSV geisty saved brings its formulas back** from the
+  undo history, while the file itself has only their values. Without this,
+  undo would replay edits against values instead of formulas. Opening the
+  CSV elsewhere still shows values only.
+- [ ] **No history is kept for a CSV whose sheet has column formulas**: the
+  file can't hold the cells they hide. `.geisty` keeps it.
+- [ ] **The undo file is rewritten whole on each save**, not appended as
+  planned. It is small (51 kB after deleting 1000 rows of the 1 GB file).
+  Undo files are never pruned, like vim's.
+- [ ] **Deleting or inserting rows near the top makes the next `.geisty`
+  save recompress every chunk** (about 5 s for 1 GB rather than 0.5 s),
+  because chunks no longer start at multiples of 4096 rows. Re-slicing
+  decoded chunks would fix it.
+- [ ] **CSV to `.geisty` takes 3.3–5 s for 1 GB**, CPU-bound on checking
+  every cell's text, against the "at disk speed" budget.
+- [ ] **Fixed on the way:** deleting the last column of a CSV left it in
+  untouched rows (`a,b,c` was written back unchanged).
+- [ ] **Saving copies the cells map and undo tree on the main thread**, like
+  the snapshot does. It grows with edits, not with the file.
+
+## Measured (M4, M2 MacBook, release build)
+
+Measured with `cargo run --release -p geisty-core --example native` on the
+1 GB, 15.5M-row file, under some background load (numbers vary by about 2x):
+
+- CSV (1074 MB) to `.geisty` (327 MB): **3.3–5.2 s**.
+- Opening the `.geisty` file: **0.8–1.1 ms**. First cell from the middle:
+  **0.3 ms**. A screen of cells after that: **1 ms**.
+- Saving `.geisty` again, untouched: **0.35–0.43 s**. After one edit:
+  **0.49–0.75 s**. With two formula columns added: **0.64–0.96 s**.
+  After deleting 1000 rows near the top: **4.9–5.9 s** (see above).
+- Column formula over the stored columns: **175–215 ms** the first time,
+  **28–55 ms** after that.
+- Keeping the undo history: **35–42 ms** (hashing the 327 MB file), encoding
+  **at most 5 ms**. Finding it again on opening: **36 ms**.
 
 ## Measured (M3, M2 MacBook, release build)
 

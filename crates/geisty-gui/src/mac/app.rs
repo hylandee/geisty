@@ -19,7 +19,7 @@ use objc2_foundation::{
 };
 
 use super::view::{GridView, State};
-use crate::load::{Source, load};
+use crate::load::{Source, load, undo_dir};
 use crate::pane::Pane;
 
 /// Instance variables of [`AppDelegate`].
@@ -114,14 +114,14 @@ impl AppDelegate {
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
         let name = source.name();
-        let state = State::new(
-            window.backingScaleFactor(),
-            |scale, char_px| match &source {
+        let state = State::new(window.backingScaleFactor(), |scale, char_px| {
+            match &source {
                 Source::New => Pane::untitled(scale, char_px),
                 Source::File(path) => Pane::loading(name, Some(path.clone()), scale, char_px),
                 Source::Stdin => Pane::loading(name, None, scale, char_px),
-            },
-        )?;
+            }
+            .with_undo_dir(undo_dir())
+        })?;
         view.attach(state);
         if source != Source::New {
             start_loading(source, &view, mtm)?;
@@ -147,7 +147,7 @@ fn start_loading(
     std::thread::Builder::new()
         .name("geisty-load".to_owned())
         .spawn(move || {
-            load(&source, |event| {
+            load(&source, undo_dir().as_deref(), |event| {
                 let view = Arc::clone(&view);
                 DispatchQueue::main().exec_async(move || {
                     let mtm =

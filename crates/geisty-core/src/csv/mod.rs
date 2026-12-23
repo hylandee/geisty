@@ -36,6 +36,7 @@ pub(crate) fn write_quoted_field(text: &str, dialect: Dialect, out: &mut Vec<u8>
     )
 }
 pub use sheet::CsvSheet;
+pub(crate) use sheet::make_single_line;
 pub use summary::{Summary, summarize};
 
 use crate::coord::Row;

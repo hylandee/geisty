@@ -156,7 +156,7 @@ impl CellSource for CsvSheet {
 
 /// Rewrites `out[start..]` for one-line display: newlines become `↵`, a `\r`
 /// before one is dropped, and other control characters become spaces.
-fn make_single_line(out: &mut String, start: usize) {
+pub(crate) fn make_single_line(out: &mut String, start: usize) {
     let text: String = out[start..].replace("\r\n", "\n");
     out.truncate(start);
     out.extend(text.chars().map(|c| match c {

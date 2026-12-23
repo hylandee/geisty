@@ -11,4 +11,4 @@ pub mod value;
 pub use bind::{Formula, Layout, Node, Ref};
 pub use func::Function;
 pub use parse::{Addr, BinOp, Expr, ParseError, Pin, UnOp, parse, shift_refs};
-pub use value::{CHUNK_ROWS, Chunk, ErrorKind, Value, ValueRef, write_number};
+pub use value::{CHUNK_ROWS, CHUNK_ROWS_U32, Chunk, ErrorKind, Value, ValueRef, write_number};

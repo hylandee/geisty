@@ -81,14 +81,40 @@ gain a dependency on `geisty-vim` or `geisty-gui`.
   `:w` writes back to the file you opened, in the same dialect. Untouched rows
   are written byte-for-byte and rows with missing columns are kept as they are.
   Formulas are written as their values, with a warning.
-- **`.geisty`:** our own binary format.
+- **`.geisty`:** our own binary format (layout in `geisty-core/src/store`).
   - Starts with a magic number and a **mandatory format version**, followed by
-    a section table.
-  - Each sheet is stored as typed column chunks compressed with zstd, with
-    separate sections for formulas and view or format state.
-  - Files are memory-mapped and loaded lazily.
-  - Older versions are upgraded by explicit migration code.
+    a section table. A section marked required that a reader doesn't know
+    makes it refuse the file; other unknown sections are skipped.
+  - Each sheet is stored as typed column chunks of 4096 rows, each a
+    `Chunk` compressed with zstd (level 1), with separate sections for
+    formulas and view state (the cursor). The NaN-box tags are part of the
+    format and must not change.
+  - **Cells keep their text exactly:** a cell is stored as a number only if
+    formatting the number gives its text back, so `007`, `1.50` and `1e3`
+    stay text slots and come back byte for byte.
+  - Formula cells are stored empty and their formulas by position. A column
+    formula's column stores the cells it hides, which show again if the
+    formula is removed.
+  - Files are memory-mapped; chunks decompress on first use. A damaged chunk
+    reads as empty and is counted, rather than failing the whole file.
+  - Saving a `.geisty` file from one copies untouched chunks without
+    recompressing them: rows still in place, no edited cells in that column
+    chunk, not a formula column.
+  - Older versions are upgraded by explicit migration code. A checked-in
+    version 1 file (`tests/fixtures/v1.geisty`) must always open.
   - We do not derive the format with serde.
+- **Undo history (undodir):** saving the document's own file also keeps its
+  undo tree, in `~/Library/Application Support/geisty/undo/`, in a file named
+  by a hash of the file's full path. The undo file holds the saved file's
+  xxh3 hash and length; opening a file restores the history only if both
+  match and nothing has been edited yet.
+  - Ids are rebased onto the file as saved, and what the history read from
+    the old file is stored with it: the text an undo goes back to, the cells
+    of deleted rows and columns (at most 1M cells; past that the history is
+    not kept, with a message), and for a CSV its formula cells, so the
+    reopened sheet is exactly the state the history describes. A CSV whose
+    sheet has column formulas keeps no history.
+  - The undo file is rewritten whole on each save (not appended).
 - **Format by extension:** `:w name.geisty` keeps everything, and
   `:w name.csv` writes values only.
 - **Filters:** a filter is view state, so `:w` writes all rows. Use

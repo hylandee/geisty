@@ -9,6 +9,7 @@ pub mod doc;
 pub mod formula;
 pub mod layout;
 pub mod sheet;
+pub mod store;
 pub mod synthetic;
 pub mod viewport;
 

@@ -13,6 +13,8 @@ memchr.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 regex.workspace = true
+zstd.workspace = true
+twox-hash.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]

@@ -326,6 +326,7 @@ impl GridView {
     pub(crate) fn on_load(&self, event: LoadEvent) {
         self.with_state(|s| s.on_load(event));
         self.request_frame();
+        self.recalc_in_background();
     }
 
     /// Whether the window may close; if not, says why in the status line.

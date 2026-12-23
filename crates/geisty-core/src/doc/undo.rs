@@ -16,7 +16,7 @@ pub(crate) enum Step {
     Redo(usize),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Node<C> {
     parent: usize,
     /// The child `redo` goes to: the most recently created or visited.
@@ -25,7 +25,7 @@ struct Node<C> {
 }
 
 /// The undo tree, over changes of type `C`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct UndoTree<C> {
     nodes: Vec<Node<C>>,
     current: usize,
@@ -117,6 +117,49 @@ impl<C> UndoTree<C> {
                 self.current = n;
             }
         }
+    }
+
+    /// Every node in creation order: parent, redo child and change (none
+    /// for the root).
+    pub(crate) fn parts(&self) -> impl Iterator<Item = (usize, Option<usize>, Option<&C>)> {
+        self.nodes
+            .iter()
+            .map(|n| (n.parent, n.redo_child, n.change.as_ref()))
+    }
+
+    /// A tree from [`UndoTree::parts`], at state `current`. `None` unless
+    /// it is a tree: one root first, every other node after its parent, and
+    /// every redo child one of the node's children.
+    pub(crate) fn from_parts(
+        parts: Vec<(usize, Option<usize>, Option<C>)>,
+        current: usize,
+    ) -> Option<Self> {
+        let n = parts.len();
+        if n == 0 || current >= n {
+            return None;
+        }
+        for (i, (parent, redo, change)) in parts.iter().enumerate() {
+            let shape_ok = if i == 0 {
+                *parent == 0 && change.is_none()
+            } else {
+                *parent < i && change.is_some()
+            };
+            let redo_ok = redo.is_none_or(|r| r < n && r > i && parts[r].0 == i);
+            if !shape_ok || !redo_ok {
+                return None;
+            }
+        }
+        Some(Self {
+            nodes: parts
+                .into_iter()
+                .map(|(parent, redo_child, change)| Node {
+                    parent,
+                    redo_child,
+                    change,
+                })
+                .collect(),
+            current,
+        })
     }
 
     /// `n` and its ancestors up to the root, nearest first.

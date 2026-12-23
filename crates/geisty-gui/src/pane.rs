@@ -11,7 +11,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use geisty_core::csv::{CsvTable, HeaderRow, Summary};
-use geisty_core::doc::{Document, RecalcDone, RecalcJob, Snapshot, WriteReport};
+use geisty_core::doc::{
+    Document, HistoryParts, NotKept, RecalcDone, RecalcJob, Snapshot, WriteReport, keep_history,
+};
+use geisty_core::store::StoredSheet;
 use geisty_core::{
     Align, CellSource, Col, ColumnLayout, Cursor, Direction, GridMetrics, GridSize, Row, Viewport,
 };
@@ -110,13 +113,26 @@ pub struct SaveJob {
     quit: bool,
     /// Whether this writes the document's own file (rather than a copy).
     own: bool,
+    /// The undo history to keep with the file, and the folder to keep it in.
+    history: Option<(PathBuf, HistoryParts)>,
 }
 
 impl SaveJob {
-    /// Writes the file. Blocks for as long as the write takes.
+    /// Writes the file, then its undo history. Blocks for as long as the
+    /// writes take.
     pub fn run(self: Box<Self>) -> SaveDone {
         let result = self.snapshot.save(&self.path);
-        SaveDone { job: self, result }
+        let history = match (&result, &self.history) {
+            (Ok(_), Some((dir, parts))) => {
+                keep_history(dir, &self.path, parts, crate::load::is_native(&self.path)).err()
+            }
+            _ => None,
+        };
+        SaveDone {
+            job: self,
+            result,
+            history,
+        }
     }
 }
 
@@ -125,6 +141,8 @@ impl SaveJob {
 pub struct SaveDone {
     job: Box<SaveJob>,
     result: io::Result<WriteReport>,
+    /// Why the undo history wasn't kept, if it wasn't.
+    history: Option<NotKept>,
 }
 
 /// One window's editor state.
@@ -163,6 +181,8 @@ pub struct Pane {
     recalculating: Option<Instant>,
     /// A `:w` waiting for formulas to finish: path, force, quit.
     write_after_recalc: Option<(Option<String>, bool, bool)>,
+    /// Where undo histories are kept; none: they aren't.
+    undo_dir: Option<PathBuf>,
 }
 
 impl Pane {
@@ -191,9 +211,17 @@ impl Pane {
             saving: false,
             recalculating: None,
             write_after_recalc: None,
+            undo_dir: None,
         };
         pane.relayout();
         pane
+    }
+
+    /// The same pane, keeping undo histories in `dir`.
+    #[must_use]
+    pub fn with_undo_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.undo_dir = dir;
+        self
     }
 
     /// An empty, unnamed sheet.
@@ -262,6 +290,10 @@ impl Pane {
         match event {
             LoadEvent::Indexed(table) => self.show_table(table),
             LoadEvent::Summarized(summary) => self.add_summary(summary),
+            LoadEvent::Stored(sheet) => self.show_stored(&sheet),
+            LoadEvent::History(history) => {
+                self.doc.restore_history(*history);
+            }
             LoadEvent::NewFile => {
                 self.load = LoadState::Ready;
                 self.load_started = None;
@@ -283,6 +315,27 @@ impl Pane {
         self.vim.cursor = self.vim.cursor.clamped(self.doc.size());
         self.relayout();
         if let Some(started) = self.load_started {
+            self.opened_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.message = Some(format!("opened in {:.0} ms", self.opened_ms));
+        }
+    }
+
+    fn show_stored(&mut self, sheet: &Arc<StoredSheet>) {
+        self.doc = Document::from_stored(sheet);
+        self.stamp = self.path.as_deref().and_then(FileStamp::of);
+        self.load = LoadState::Ready;
+        let header = if sheet.header() {
+            HeaderRow::Present
+        } else {
+            HeaderRow::Absent
+        };
+        self.set_header(header);
+        let (row, col) = sheet.cursor();
+        self.vim.cursor = Cursor::new(row, col).clamped(self.doc.size());
+        self.relayout();
+        self.viewport
+            .reveal(self.vim.cursor, &self.metrics, &self.layout);
+        if let Some(started) = self.load_started.take() {
             self.opened_ms = started.elapsed().as_secs_f64() * 1000.0;
             self.message = Some(format!("opened in {:.0} ms", self.opened_ms));
         }
@@ -445,8 +498,14 @@ impl Pane {
         }
         self.saving = true;
         self.message = Some(format!("writing \"{}\"…", display_name(&target)));
+        let history = self
+            .undo_dir
+            .clone()
+            .filter(|_| own && self.doc.has_history())
+            .map(|dir| (dir, self.doc.history_parts()));
         PaneEffect::Save(Box::new(SaveJob {
-            snapshot: self.doc.snapshot(),
+            history,
+            snapshot: self.doc.snapshot().with_cursor(self.vim.cursor),
             path: target,
             state: self.doc.state(),
             rows: self.doc.size().rows,
@@ -458,7 +517,11 @@ impl Pane {
     /// Applies the result of a background save.
     pub fn on_saved(&mut self, done: SaveDone) -> PaneEffect {
         self.saving = false;
-        let SaveDone { job, result } = done;
+        let SaveDone {
+            job,
+            result,
+            history,
+        } = done;
         match result {
             Ok(report) => {
                 if job.own {
@@ -474,10 +537,16 @@ impl Pane {
                 if report.formulas > 0 {
                     let _ = write!(
                         message,
-                        " ({} formula{} written as values: CSV holds no formulas)",
+                        " ({} formula{} written as values: :w {}.geisty keeps them)",
                         report.formulas,
-                        if report.formulas == 1 { "" } else { "s" }
+                        if report.formulas == 1 { "" } else { "s" },
+                        job.path
+                            .file_stem()
+                            .map_or_else(|| "name".into(), |s| s.to_string_lossy().into_owned())
                     );
+                }
+                if let Some(why) = history {
+                    let _ = write!(message, " (undo history not kept: {why})");
                 }
                 if report.lost_chars > 0 {
                     let _ = write!(
@@ -951,12 +1020,129 @@ mod tests {
         pane.on_saved(save.run());
         assert_eq!(
             left(&pane),
-            "\"data.csv\" 3L, 29B written (1 formula written as values: CSV holds no formulas)"
+            "\"data.csv\" 3L, 29B written (1 formula written as values: :w data.geisty keeps them)"
         );
         assert_eq!(
             fs::read_to_string(&path).expect("read"),
             "price,qty,total\n2,3,6\n4,5,20\n"
         );
+    }
+
+    #[test]
+    fn geisty_files_keep_formulas_and_the_cursor() {
+        let dir = TempDir::new("native");
+        let csv = dir.file("data.csv", "price,qty\n2,3\n4,5\n");
+        let mut pane = open(&csv);
+        type_keys(&mut pane, ":col total = price * qty<CR>j");
+        let job = pane.take_recalc().expect("formulas");
+        assert!(matches!(pane.recalc_done(job.run()), PaneEffect::Redraw));
+        let native = dir.0.join("data.geisty");
+        let keys = format!(":w {}<CR>", native.display());
+        let PaneEffect::Save(save) = type_keys(&mut pane, &keys).pop().expect("an effect") else {
+            panic!("saves; status {}", left(&pane));
+        };
+        pane.on_saved(save.run());
+        assert!(
+            left(&pane).starts_with("\"data.geisty\""),
+            "{}",
+            left(&pane)
+        );
+
+        let mut back = Pane::loading("data.geisty".into(), Some(native.clone()), 1.0, 8.0);
+        back.resize([800.0, 600.0]);
+        let events = std::cell::RefCell::new(Vec::new());
+        crate::load::load(&crate::load::Source::File(native), None, |e| {
+            events.borrow_mut().push(e);
+        });
+        for e in events.into_inner() {
+            back.on_load(e);
+        }
+        let job = back.take_recalc().expect("formulas recalculate on open");
+        back.recalc_done(job.run());
+        assert_eq!(back.vim.cursor, Cursor::new(1, 2), "the cursor as saved");
+        assert_eq!(
+            back.doc.column_formula(Col(2)).as_deref(),
+            Some("price * qty")
+        );
+        let mut s = String::new();
+        back.doc.write_cell(Row(2), Col(2), &mut s);
+        assert_eq!(s, "20");
+    }
+
+    /// Opens `path` the way the app does, keeping histories in `undo`.
+    fn open_with_history(path: &Path, undo: &Path) -> Pane {
+        let mut pane = Pane::loading(display_name(path), Some(path.to_owned()), 1.0, 8.0)
+            .with_undo_dir(Some(undo.to_owned()));
+        pane.resize([800.0, 600.0]);
+        let events = std::cell::RefCell::new(Vec::new());
+        let source = crate::load::Source::File(path.to_owned());
+        crate::load::load(&source, Some(undo), |e| events.borrow_mut().push(e));
+        for e in events.into_inner() {
+            pane.on_load(e);
+        }
+        pane
+    }
+
+    #[test]
+    fn undo_reaches_past_a_save_after_reopening() {
+        for name in ["data.csv", "data.geisty"] {
+            let dir = TempDir::new(&format!("undofile-{name}"));
+            let undo = dir.0.join("undo");
+            let csv = dir.file("data.csv", "a,b\n1,2\n3,4\n");
+            let path = dir.0.join(name);
+            if name == "data.geisty" {
+                let mut convert = open(&csv);
+                let keys = format!(":w {}<CR>", path.display());
+                let PaneEffect::Save(job) = type_keys(&mut convert, &keys).pop().expect("saves")
+                else {
+                    panic!("saves; status {}", left(&convert));
+                };
+                convert.on_saved(job.run());
+            }
+            let mut pane = open_with_history(&path, &undo);
+            type_keys(&mut pane, "xjdd");
+            let PaneEffect::Save(job) = type_keys(&mut pane, ":w<CR>").pop().expect("an effect")
+            else {
+                panic!("saves; status {}", left(&pane));
+            };
+            pane.on_saved(job.run());
+            assert!(!left(&pane).contains("not kept"), "{}", left(&pane));
+            assert!(
+                undo.read_dir().expect("undo folder").count() == 1,
+                "one undo file"
+            );
+
+            let grid = |p: &Pane| {
+                let size = p.doc.size();
+                p.doc.block(0..size.rows, 0..size.cols)
+            };
+            let saved = grid(&pane);
+            type_keys(&mut pane, "u");
+            let before = grid(&pane);
+            type_keys(&mut pane, "u");
+            let first = grid(&pane);
+            assert_ne!(before, saved);
+
+            let mut back = open_with_history(&path, &undo);
+            assert_eq!(grid(&back), saved, "{name}");
+            assert!(!back.doc.is_modified());
+            type_keys(&mut back, "u");
+            assert_eq!(grid(&back), before, "{name}: undone past the save");
+            type_keys(&mut back, "u");
+            assert_eq!(grid(&back), first, "{name}");
+            type_keys(&mut back, "<C-r><C-r>");
+            assert_eq!(grid(&back), saved);
+            assert!(!back.doc.is_modified(), "back at the saved state");
+
+            // Changed elsewhere: the history no longer fits, so isn't used.
+            if name == "data.csv" {
+                fs::write(&path, "other\n").expect("write");
+                let mut other = open_with_history(&path, &undo);
+                type_keys(&mut other, "u");
+                assert_eq!(grid(&other), [["other"]]);
+                assert!(!other.doc.is_modified(), "nothing to undo");
+            }
+        }
     }
 
     #[test]

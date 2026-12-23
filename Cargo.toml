@@ -22,6 +22,10 @@ rayon = "1.12.0"
 rustc-hash = { version = "2.1.5", default-features = false, features = ["std"] }
 # Formulas: regular expressions (matches, extract, replace).
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+# .geisty files: compressed column chunks (zstd), and a fast content hash
+# (xxh3) to tell whether a saved undo history still matches its file.
+zstd = { version = "0.14.5", default-features = false }
+twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash3_64"] }
 
 # macOS bindings (geisty-gui only).
 objc2 = "0.6.5"

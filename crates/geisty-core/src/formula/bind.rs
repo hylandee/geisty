@@ -103,6 +103,27 @@ impl Formula {
         }
     }
 
+    /// A formula from its bound tree, or from the text it was typed as when
+    /// that didn't parse (as saved in an undo file).
+    pub(crate) fn from_parts(node: Node, source: Option<Box<str>>) -> Self {
+        if let Some(source) = source {
+            return Self {
+                node: Node::Lit(Value::Error(super::ErrorKind::Syntax)),
+                error: parse(&source).err(),
+                source: Some(source),
+                regexes: Regexes::default(),
+            };
+        }
+        let mut regexes = Regexes::default();
+        collect_regexes(&node, &mut regexes);
+        Self {
+            node,
+            source: None,
+            error: None,
+            regexes,
+        }
+    }
+
     /// Why the formula didn't parse, if it didn't.
     pub fn error(&self) -> Option<&ParseError> {
         self.error.as_ref()
@@ -159,7 +180,7 @@ fn bind(expr: &Expr, layout: &impl Layout) -> Node {
     }
 }
 
-fn collect_regexes(node: &Node, out: &mut Regexes) {
+pub(crate) fn collect_regexes(node: &Node, out: &mut Regexes) {
     match node {
         Node::Call(f, args) => {
             if matches!(f, Function::Matches | Function::Extract | Function::Replace)

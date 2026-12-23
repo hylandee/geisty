@@ -1,4 +1,4 @@
-//! Writing a document back as CSV.
+//! Writing a document: back as CSV, or as a `.geisty` file.
 //!
 //! Rows nobody edited are copied byte-for-byte, line ending included. Edited
 //! and new rows are written in the file's dialect; within an edited row, the
@@ -10,25 +10,46 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::base::BaseData;
 use super::base_index;
 use super::calc::ColumnValues;
 use super::order::{FIRST_ADDED, Id, Order};
-use crate::coord::Row;
+use crate::coord::{Cursor, Row};
 use crate::csv::{CsvTable, Dialect, FieldSpan, write_quoted_field};
+use crate::formula::CHUNK_ROWS;
+use crate::store::{self, Cell, Extra, RowSource, StoredSheet};
 
 /// A consistent copy of a document's contents, for writing on another
 /// thread while editing continues.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    table: Option<Arc<CsvTable>>,
+    base: Option<BaseData>,
     rows: Order,
     cols: Order,
+    /// The column ids in order, for writing cells by position.
+    col_ids: Vec<Id>,
+    /// How many columns the file had: fewer now means some were deleted, so
+    /// rows can't be copied raw.
+    base_cols: u32,
+    /// Rows with edited cells, by column, sorted: chunks without any can be
+    /// copied from a `.geisty` base as they are.
+    edited_by_col: FxHashMap<Id, Vec<Id>>,
     /// Text to write for edited cells (formula cells as their values).
     cells: FxHashMap<(Id, Id), Box<str>>,
     edited_rows: FxHashMap<Id, u32>,
     computed: Computed,
+    native: Native,
+}
+
+/// What only a `.geisty` file keeps: the formulas themselves and the view.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Native {
+    /// Cells holding formulas, stored as formulas rather than values.
+    pub(crate) formula_cells: FxHashSet<(Id, Id)>,
+    /// Header, cursor and formula sources by position.
+    pub(crate) extra: Extra,
 }
 
 /// Formula values a snapshot writes.
@@ -54,22 +75,51 @@ pub struct WriteReport {
 }
 
 impl Snapshot {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a plain copy of the document's parts, built in one place"
+    )]
     pub(super) fn new(
-        table: Option<Arc<CsvTable>>,
+        base: Option<BaseData>,
         rows: Order,
         cols: Order,
         cells: FxHashMap<(Id, Id), Box<str>>,
         edited_rows: FxHashMap<Id, u32>,
         computed: Computed,
+        native: Native,
+        base_cols: u32,
     ) -> Self {
+        let col_ids = (0..cols.len()).filter_map(|c| cols.get(c)).collect();
+        let mut edited_by_col: FxHashMap<Id, Vec<Id>> = FxHashMap::default();
+        for &(r, c) in cells.keys() {
+            edited_by_col.entry(c).or_default().push(r);
+        }
+        for rows in edited_by_col.values_mut() {
+            rows.sort_unstable();
+        }
         Self {
-            table,
+            base,
             rows,
             cols,
+            col_ids,
+            base_cols,
+            edited_by_col,
             cells,
             edited_rows,
             computed,
+            native,
         }
+    }
+
+    /// The snapshot with the cursor to save in a `.geisty` file.
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: Cursor) -> Self {
+        self.native.extra.cursor = (cursor.row.0, cursor.col.0);
+        self
+    }
+
+    fn table(&self) -> Option<&Arc<CsvTable>> {
+        self.base.as_ref().and_then(BaseData::table)
     }
 
     /// The text to write for a cell that doesn't come from the file: an
@@ -88,9 +138,7 @@ impl Snapshot {
     }
 
     fn dialect(&self) -> Dialect {
-        self.table
-            .as_ref()
-            .map_or_else(Dialect::default, |t| *t.dialect())
+        self.table().map_or_else(Dialect::default, |t| *t.dialect())
     }
 
     /// Writes the document as CSV to `out`.
@@ -103,7 +151,7 @@ impl Snapshot {
         let mut w = RowWriter {
             out,
             report: WriteReport::default(),
-            ends_with_newline: self.table.as_ref().is_none_or(|t| t.ends_with_terminator()),
+            ends_with_newline: self.table().is_none_or(|t| t.ends_with_terminator()),
             total: self.rows.len(),
             pos: 0,
             line: Vec::with_capacity(4096),
@@ -121,12 +169,14 @@ impl Snapshot {
             .collect();
         edited.sort_unstable();
         w.report.formulas = self.computed.formulas;
-        let raw_ok = self.cols.is_identity() && self.computed.columns.is_empty();
+        let raw_ok = self.cols.is_identity()
+            && self.cols.len() >= self.base_cols
+            && self.computed.columns.is_empty();
         for run in self.rows.runs() {
             let end = run.first + u64::from(run.len);
             let mut id = run.first;
             while id < end {
-                if let (Some(table), true) = (&self.table, raw_ok && id < FIRST_ADDED) {
+                if let (Some(table), true) = (self.table(), raw_ok && id < FIRST_ADDED) {
                     let k = edited.partition_point(|&e| e < id);
                     let stop = edited.get(k).copied().filter(|&e| e < end).unwrap_or(end);
                     if stop > id {
@@ -153,18 +203,19 @@ impl Snapshot {
     ) -> io::Result<()> {
         w.line.clear();
         let mut terminator: &[u8] = dialect.terminator.bytes();
-        match &self.table {
-            Some(table) if id < FIRST_ADDED => {
-                let row = Row(base_index(id));
-                w.report.lost_chars +=
-                    self.serialize(Some((table, row)), id, &mut w.spans, &mut w.line);
+        let row = Row(base_index(id.min(FIRST_ADDED - 1)));
+        let base = match &self.base {
+            Some(BaseData::Csv(table)) if id < FIRST_ADDED => {
                 let original = table.row_terminator(row);
                 if !original.is_empty() {
                     terminator = original;
                 }
+                RowBase::Csv(table, row)
             }
-            _ => w.report.lost_chars += self.serialize(None, id, &mut w.spans, &mut w.line),
-        }
+            Some(BaseData::Stored(s)) if id < FIRST_ADDED => RowBase::Stored(s, row.0),
+            _ => RowBase::None,
+        };
+        w.report.lost_chars += self.serialize(base, id, &mut w.spans, &mut w.line);
         w.pos += 1;
         if w.pos < w.total || w.ends_with_newline {
             w.line.extend_from_slice(terminator);
@@ -178,13 +229,13 @@ impl Snapshot {
     /// file. Returns the number of characters the encoding lost.
     fn serialize(
         &self,
-        base: Option<(&Arc<CsvTable>, Row)>,
+        base: RowBase<'_>,
         id: Id,
         spans: &mut Vec<FieldSpan>,
         line: &mut Vec<u8>,
     ) -> usize {
         let dialect = self.dialect();
-        let bytes: &[u8] = if let Some((table, row)) = base {
+        let bytes: &[u8] = if let RowBase::Csv(table, row) = base {
             table.split_row(row, spans)
         } else {
             spans.clear();
@@ -192,10 +243,14 @@ impl Snapshot {
         };
         let original_fields = spans.len();
         let mut buf = String::new();
+        let mut stored = String::new();
         // A new row, or one as wide as the file's rows, gets the sheet's full
         // width (so an added column stays aligned). A row that was short in
         // the file keeps its fields, or up to its last non-empty cell.
-        let full = base.is_none_or(|(table, _)| original_fields >= table.initial_width() as usize);
+        let full = match base {
+            RowBase::Csv(table, _) => original_fields >= table.initial_width() as usize,
+            _ => true,
+        };
         let count = if full {
             self.cols.len()
         } else {
@@ -218,9 +273,12 @@ impl Snapshot {
             let cid = self.cols.get(c).expect("c < len");
             if let Some(text) = self.written_text(id, cid, &mut buf) {
                 lost += write_quoted_field(text, dialect, line);
-            } else if cid < FIRST_ADDED
-                && let Some(span) = spans.get(base_index(cid) as usize)
-            {
+            } else if cid >= FIRST_ADDED {
+            } else if let RowBase::Stored(s, row) = base {
+                stored.clear();
+                s.write_text(row, base_index(cid), &mut stored);
+                lost += write_quoted_field(&stored, dialect, line);
+            } else if let Some(span) = spans.get(base_index(cid) as usize) {
                 line.extend_from_slice(&bytes[span.start..span.end]);
             }
         }
@@ -231,6 +289,9 @@ impl Snapshot {
     /// flushed to disk, then renamed over `path`, so a crash never leaves a
     /// half-written file. Keeps the original file's permissions.
     pub fn save(&self, path: &Path) -> io::Result<WriteReport> {
+        let native = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("geisty"));
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a file path"))?;
@@ -244,7 +305,11 @@ impl Snapshot {
                 file.set_permissions(meta.permissions())?;
             }
             let mut out = BufWriter::with_capacity(1 << 20, file);
-            let report = self.write_csv(&mut out)?;
+            let report = if native {
+                self.write_geisty(&mut out)?
+            } else {
+                self.write_csv(&mut out)?
+            };
             out.into_inner()
                 .map_err(io::IntoInnerError::into_error)?
                 .sync_all()?;
@@ -255,6 +320,129 @@ impl Snapshot {
             let _ = fs::remove_file(&tmp);
         }
         result
+    }
+}
+
+impl Snapshot {
+    /// Writes the document as a `.geisty` file: every cell's text, formulas
+    /// as formulas, and the header and cursor.
+    pub fn write_geisty<W: Write + io::Seek>(&self, out: &mut W) -> io::Result<WriteReport> {
+        let bytes = store::write(self, &self.native.extra, out)?;
+        out.flush()?;
+        Ok(WriteReport {
+            bytes,
+            ..WriteReport::default()
+        })
+    }
+}
+
+/// Where an output row's untouched cells come from.
+#[derive(Clone, Copy)]
+enum RowBase<'a> {
+    None,
+    Csv(&'a CsvTable, Row),
+    Stored(&'a StoredSheet, u32),
+}
+
+/// Scratch for reading a row: field spans and a cell's text.
+#[derive(Default)]
+pub struct RowScratch {
+    spans: Vec<FieldSpan>,
+    text: String,
+}
+
+impl RowSource for Snapshot {
+    type Scratch = RowScratch;
+
+    fn rows(&self) -> u32 {
+        self.rows.len()
+    }
+
+    fn cols(&self) -> u32 {
+        self.cols.len()
+    }
+
+    fn row(
+        &self,
+        row: u32,
+        wanted: &[bool],
+        scratch: &mut RowScratch,
+        cell: &mut dyn FnMut(u32, Cell<'_>),
+    ) {
+        let Some(id) = self.rows.get(row) else { return };
+        // Most rows have no edits: skip the lookups for them.
+        let edited = self.edited_rows.contains_key(&id);
+        let bytes: &[u8] = match &self.base {
+            Some(BaseData::Csv(table)) if id < FIRST_ADDED => {
+                table.split_row(Row(base_index(id)), &mut scratch.spans)
+            }
+            _ => {
+                scratch.spans.clear();
+                &[]
+            }
+        };
+        for (c, &cid) in (0..).zip(&self.col_ids) {
+            // Under a column formula, the cells it hides are stored, so
+            // removing the formula later shows them again.
+            if !wanted.get(c as usize).copied().unwrap_or(true) {
+                continue;
+            }
+            if edited {
+                if self.native.formula_cells.contains(&(id, cid)) {
+                    continue;
+                }
+                if let Some(text) = self.cells.get(&(id, cid)) {
+                    cell(c, Cell::Text(text));
+                    continue;
+                }
+            }
+            if id >= FIRST_ADDED || cid >= FIRST_ADDED {
+                continue;
+            }
+            match &self.base {
+                Some(BaseData::Csv(table)) => {
+                    if let Some(&span) = scratch.spans.get(base_index(cid) as usize) {
+                        scratch.text.clear();
+                        table.write_span(bytes, span, &mut scratch.text);
+                        cell(c, Cell::Text(&scratch.text));
+                    }
+                }
+                Some(BaseData::Stored(s)) => {
+                    cell(c, Cell::Stored(s.cell(base_index(id), base_index(cid))));
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn raw_chunk(&self, col: u32, k: usize) -> Option<(&[u8], store::Fill)> {
+        let Some(BaseData::Stored(s)) = &self.base else {
+            return None;
+        };
+        let cid = *self.col_ids.get(col as usize)?;
+        if cid >= FIRST_ADDED {
+            return None;
+        }
+        let (bytes, fill, n) = s.raw_chunk(base_index(cid), k)?;
+        // The output chunk must be exactly the stored one: the same rows, in
+        // place, none edited in this column.
+        let start = u32::try_from(k * CHUNK_ROWS).ok()?;
+        let len = u32::try_from(n).ok()?;
+        if (self.rows.len() - start).min(crate::formula::CHUNK_ROWS_U32) != len {
+            return None;
+        }
+        let mut runs = self.rows.segments(start..start + len);
+        let run = runs.next()?;
+        if runs.next().is_some() || run.first != Id::from(start) || run.len != len {
+            return None;
+        }
+        if let Some(rows) = self.edited_by_col.get(&cid) {
+            let first = rows.partition_point(|&r| r < Id::from(start));
+            if rows.get(first).is_some_and(|&r| r < Id::from(start + len)) {
+                return None;
+            }
+        }
+        Some((bytes, fill))
     }
 }
 
@@ -389,6 +577,13 @@ mod tests {
         let mut d = doc("a,\"b\",c\n1,\"2\",3\n");
         d.delete_cols(0..1);
         assert_eq!(written(&d), "\"b\",c\n\"2\",3\n");
+    }
+
+    #[test]
+    fn deleting_the_last_column_removes_it_from_untouched_rows() {
+        let mut d = doc("a,b,c\n1,2,3\n");
+        d.delete_cols(2..3);
+        assert_eq!(written(&d), "a,b\n1,2\n");
     }
 
     #[test]

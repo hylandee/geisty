@@ -6,17 +6,19 @@
 //! column count, data-motion shortcuts) follows.
 
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use geisty_core::csv::{CsvTable, DialectHint, Summary, summarize};
+use geisty_core::doc::{History, find_history};
+use geisty_core::store::StoredSheet;
 
 /// What to show in the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     /// A new, empty sheet (no file given).
     New,
-    /// A CSV file.
+    /// A CSV or `.geisty` file.
     File(PathBuf),
     /// CSV read from standard input (`geisty -`).
     Stdin,
@@ -44,19 +46,52 @@ pub enum LoadEvent {
     Indexed(Arc<CsvTable>),
     /// Every row has been read: exact column count and motion shortcuts.
     Summarized(Arc<Summary>),
+    /// A `.geisty` file is open: shown whole, no summary needed.
+    Stored(Arc<StoredSheet>),
+    /// The undo history saved with the file, sent after the sheet (and its
+    /// summary) when the file is exactly as it was saved.
+    History(Box<History>),
     /// The file doesn't exist yet: start empty, and `:w` creates it.
     NewFile,
     /// The file couldn't be read.
     Failed(String),
 }
 
+/// The folder undo histories are kept in, like vim's `undodir`.
+pub fn undo_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(Path::new(&home).join("Library/Application Support/geisty/undo"))
+}
+
+/// Whether `path` names a `.geisty` file (by extension, as `:w` decides).
+pub fn is_native(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("geisty"))
+}
+
 /// Loads `source`, calling `send` with each event. Blocks for the whole load;
 /// run it off the main thread. Does nothing for [`Source::New`].
-pub fn load(source: &Source, send: impl Fn(LoadEvent)) {
+pub fn load(source: &Source, undo_dir: Option<&Path>, send: impl Fn(LoadEvent)) {
+    open(source, &send);
+    if let (Source::File(path), Some(dir)) = (source, undo_dir)
+        && let Some(history) = find_history(dir, path)
+    {
+        send(LoadEvent::History(Box::new(history)));
+    }
+}
+
+fn open(source: &Source, send: &impl Fn(LoadEvent)) {
     let table = match source {
         Source::New => return,
         Source::File(path) if !path.exists() => {
             send(LoadEvent::NewFile);
+            return;
+        }
+        Source::File(path) if is_native(path) => {
+            match StoredSheet::open(path) {
+                Ok(sheet) => send(LoadEvent::Stored(Arc::new(sheet))),
+                Err(e) => send(LoadEvent::Failed(format!("{}: {e}", source.name()))),
+            }
             return;
         }
         Source::File(path) => CsvTable::open(path),
@@ -89,7 +124,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("geisty-load-{}.csv", std::process::id()));
         std::fs::write(&path, "a,b\n1,2,3\n").expect("write");
         let events = RefCell::new(Vec::new());
-        load(&Source::File(path.clone()), |e| events.borrow_mut().push(e));
+        load(&Source::File(path.clone()), None, |e| {
+            events.borrow_mut().push(e);
+        });
         std::fs::remove_file(&path).expect("cleanup");
         let events = events.into_inner();
         assert!(matches!(&events[0], LoadEvent::Indexed(t) if t.row_count() == 2));
@@ -100,7 +137,7 @@ mod tests {
     fn a_missing_file_is_a_new_file() {
         let events = RefCell::new(Vec::new());
         let source = Source::File("/nonexistent/x.csv".into());
-        load(&source, |e| events.borrow_mut().push(e));
+        load(&source, None, |e| events.borrow_mut().push(e));
         assert!(matches!(&events.into_inner()[..], [LoadEvent::NewFile]));
     }
 
@@ -109,7 +146,7 @@ mod tests {
         let events = RefCell::new(Vec::new());
         // A directory exists but can't be read as a file.
         let source = Source::File(std::env::temp_dir());
-        load(&source, |e| events.borrow_mut().push(e));
+        load(&source, None, |e| events.borrow_mut().push(e));
         let events = events.into_inner();
         assert!(matches!(&events[..], [LoadEvent::Failed(_)]), "{events:?}");
     }

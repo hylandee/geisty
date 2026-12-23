@@ -15,6 +15,9 @@ use crate::csv::looks_numeric;
 /// Rows per chunk of a column.
 pub const CHUNK_ROWS: usize = 4096;
 
+/// [`CHUNK_ROWS`] as a row count.
+pub const CHUNK_ROWS_U32: u32 = 4096;
+
 /// A formula error, shown in the cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -356,6 +359,85 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    /// Appends the chunk's bytes for a `.geisty` file: the count, each slot's
+    /// bits, the text and the text ends, all little-endian. The slot tags
+    /// above are part of the file format: changing them needs a new format
+    /// version.
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        let count = |n: usize| u32::try_from(n).expect("a chunk holds 4096 values");
+        out.extend_from_slice(&count(self.slots.len()).to_le_bytes());
+        for slot in &self.slots {
+            out.extend_from_slice(&slot.to_bits().to_le_bytes());
+        }
+        out.extend_from_slice(&count(self.text.len()).to_le_bytes());
+        out.extend_from_slice(self.text.as_bytes());
+        out.extend_from_slice(&count(self.ends.len()).to_le_bytes());
+        for end in &self.ends {
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+    }
+
+    /// Reads [`Chunk::encode`]'s bytes. `None` if they are damaged: anything
+    /// that would make reading a value fail is checked here.
+    pub(crate) fn decode_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        let n = r.u32()? as usize;
+        if n > CHUNK_ROWS {
+            return None;
+        }
+        let slots: Vec<f64> = (0..n)
+            .map(|_| r.u64().map(f64::from_bits))
+            .collect::<Option<_>>()?;
+        let text_len = r.u32()? as usize;
+        let text = std::str::from_utf8(r.take(text_len)?).ok()?.to_owned();
+        let ends_len = r.u32()? as usize;
+        let ends: Vec<u32> = (0..ends_len).map(|_| r.u32()).collect::<Option<_>>()?;
+        if !r.0.is_empty() {
+            return None;
+        }
+        let mut last = 0;
+        for &end in &ends {
+            if end < last || !text.is_char_boundary(end as usize) {
+                return None;
+            }
+            last = end;
+        }
+        let texts_ok = slots.iter().all(|&slot| {
+            let bits = slot.to_bits();
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the payload is the low 32 bits"
+            )]
+            let payload = bits as u32;
+            !slot.is_nan() || bits & KIND_MASK != TEXT || (payload as usize) < ends.len()
+        });
+        texts_ok.then_some(Self { slots, text, ends })
+    }
+}
+
+/// Reads little-endian numbers from the front of a slice.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+}
+
 fn tag(kind: u64, payload: u32) -> f64 {
     f64::from_bits(kind | u64::from(payload))
 }
@@ -416,5 +498,33 @@ mod tests {
         assert_eq!(c.get(7), ValueRef::Error(ErrorKind::Num));
         assert!(!c.all_numbers());
         assert_eq!(c.decode(f64::NAN), ValueRef::Error(ErrorKind::Num));
+    }
+
+    #[test]
+    fn chunks_encode_and_decode() {
+        let mut c = Chunk::with_capacity(5);
+        for v in [
+            ValueRef::Number(1.5),
+            ValueRef::Text("héllo"),
+            ValueRef::Empty,
+            ValueRef::Text(""),
+            ValueRef::Error(ErrorKind::Ref),
+        ] {
+            c.push(v);
+        }
+        let mut bytes = Vec::new();
+        c.encode(&mut bytes);
+        let back = Chunk::decode_bytes(&bytes).expect("decodes");
+        let mut again = Vec::new();
+        back.encode(&mut again);
+        assert_eq!(again, bytes);
+        assert_eq!(back.get(1), ValueRef::Text("héllo"));
+        assert_eq!(back.get(4), ValueRef::Error(ErrorKind::Ref));
+        assert_eq!(Chunk::decode_bytes(&bytes[..bytes.len() - 1]), None);
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(Chunk::decode_bytes(&longer), None);
+        // The tags are part of the .geisty format.
+        assert_eq!(EMPTY_SLOT.to_bits(), 0x7FF8_A501_0000_0000);
     }
 }

@@ -12,7 +12,9 @@
 //! column can have a column formula. Their values are computed by
 //! [`RecalcJob`]s off the main thread.
 
+mod base;
 mod calc;
+mod history;
 pub mod order;
 mod undo;
 mod write;
@@ -27,8 +29,13 @@ use crate::csv::{CsvSheet, CsvTable, Dialect, Summary, looks_numeric};
 use crate::formula::bind::{Formula, Layout};
 use crate::formula::value::{Value, ValueRef};
 use crate::sheet::{Align, CellSource, Direction};
+use crate::store::StoredSheet;
+use base::Base;
 use calc::{BaseColumn, CellEdit, Dirty, Inputs, Results};
 pub use calc::{RecalcDone, RecalcJob};
+pub use history::{
+    FileId, History, HistoryParts, MAX_DETACHED, NotKept, find_history, keep_history, undo_file,
+};
 use order::{FIRST_ADDED, Id, Order, Run};
 use undo::{Step, UndoTree};
 pub use write::{Snapshot, WriteReport};
@@ -80,7 +87,7 @@ struct Change {
 /// An editable sheet. See the module docs.
 #[derive(Debug)]
 pub struct Document {
-    base: Option<CsvSheet>,
+    base: Option<Base>,
     rows: Order,
     cols: Order,
     cells: FxHashMap<(Id, Id), CellEdit>,
@@ -108,7 +115,7 @@ pub struct Document {
 impl Document {
     /// A document over a loaded CSV.
     pub fn from_table(table: Arc<CsvTable>) -> Self {
-        let sheet = CsvSheet::new(table);
+        let sheet = Base::Csv(CsvSheet::new(table));
         let size = sheet.size();
         Self {
             base: Some(sheet),
@@ -116,6 +123,32 @@ impl Document {
             cols: Order::identity(size.cols),
             ..Self::empty()
         }
+    }
+
+    /// A document over a sheet opened from a `.geisty` file, with its
+    /// formulas and header. Formulas need a recalculation to show values.
+    pub fn from_stored(sheet: &Arc<StoredSheet>) -> Self {
+        let mut d = Self {
+            base: Some(Base::Stored(Arc::clone(sheet))),
+            rows: Order::identity(sheet.rows()),
+            cols: Order::identity(sheet.cols()),
+            header: sheet.header(),
+            ..Self::empty()
+        };
+        for f in sheet.formulas() {
+            if let (Some(r), Some(c)) = (d.rows.get(f.row), d.cols.get(f.col)) {
+                let formula = Arc::new(Formula::compile(&f.source, &d));
+                d.set_override(r, c, false, Some(CellEdit::Formula(formula)));
+            }
+        }
+        for (col, source) in sheet.col_formulas() {
+            if let Some(c) = d.cols.get(*col) {
+                let formula = Arc::new(Formula::compile(source, &d));
+                d.col_formulas.insert(c, formula);
+            }
+        }
+        d.dirty.all = true;
+        d
     }
 
     /// An empty document (a new file).
@@ -159,12 +192,15 @@ impl Document {
 
     /// Whether the background pass has finished (always true without a file).
     pub fn has_summary(&self) -> bool {
-        self.base.as_ref().is_none_or(CsvSheet::has_summary)
+        self.base.as_ref().is_none_or(Base::has_summary)
     }
 
     /// The file underneath, if any.
     pub fn table(&self) -> Option<&Arc<CsvTable>> {
-        self.base.as_ref().map(CsvSheet::table)
+        match &self.base {
+            Some(Base::Csv(s)) => Some(s.table()),
+            _ => None,
+        }
     }
 
     /// The dialect used to write the document.
@@ -669,8 +705,9 @@ impl Document {
                 .values()
                 .filter(|e| matches!(e, CellEdit::Formula(_)))
                 .count();
+        let native = self.native_parts();
         Snapshot::new(
-            self.table().cloned(),
+            self.base.as_ref().map(Base::data),
             self.rows.clone(),
             self.cols.clone(),
             cells,
@@ -680,7 +717,39 @@ impl Document {
                 header_row: self.header.then(|| self.rows.get(0)).flatten(),
                 formulas,
             },
+            native,
+            self.base.as_ref().map_or(0, |b| b.size().cols),
         )
+    }
+
+    /// The formulas by position, for a `.geisty` file.
+    fn native_parts(&self) -> write::Native {
+        let mut native = write::Native::default();
+        native.extra.header = self.header;
+        let source = |f: &Formula| {
+            let mut s = String::new();
+            f.write_source(self, &mut s);
+            s
+        };
+        for (&(r, c), edit) in &self.cells {
+            let CellEdit::Formula(f) = edit else { continue };
+            native.formula_cells.insert((r, c));
+            if let (Some(row), Some(col)) = (self.rows.position(r), self.cols.position(c)) {
+                native.extra.formulas.push(crate::store::StoredFormula {
+                    row,
+                    col,
+                    source: source(f),
+                });
+            }
+        }
+        native.extra.formulas.sort_by_key(|f| (f.row, f.col));
+        for (&c, f) in &self.col_formulas {
+            if let Some(col) = self.cols.position(c) {
+                native.extra.col_formulas.push((col, source(f)));
+            }
+        }
+        native.extra.col_formulas.sort_by_key(|f| f.0);
+        native
     }
 
     // ----- Formulas -----
@@ -830,7 +899,7 @@ impl Document {
         let dirty = std::mem::take(&mut self.dirty);
         Some(RecalcJob::new(
             Inputs {
-                table: self.table().cloned(),
+                base: self.base.as_ref().map(Base::data),
                 rows: self.rows.clone(),
                 cols: self.cols.clone(),
                 header: self.header,
@@ -1020,6 +1089,12 @@ impl CellSource for Document {
 #[cfg(test)]
 #[path = "calc_tests.rs"]
 mod calc_tests;
+#[cfg(test)]
+#[path = "history_tests.rs"]
+mod history_tests;
+#[cfg(test)]
+#[path = "native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
